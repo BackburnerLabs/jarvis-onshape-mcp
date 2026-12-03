@@ -12,6 +12,36 @@ benchmark data behind that workflow.
 
 > "felt dramatically more like writing code than anything I've tried with an LLM CAD tool."
 
+## Backburner Labs fork
+
+This is Backburner Labs' private fork of
+[ReshefElisha/jarvis-onshape-mcp](https://github.com/ReshefElisha/jarvis-onshape-mcp).
+It adds:
+
+- `create_native_feature`, for any standard Onshape feature
+- `create_loft`
+- spline sketch entities
+- assembly helpers
+- a fix for HTTP 400 errors on non-sketch features
+
+**Install (needs read access to the BackburnerLabs GitHub org):**
+
+```
+claude plugin marketplace add BackburnerLabs/jarvis-onshape-mcp
+claude plugin install jarvis-onshape-mcp@jarvis-onshape-mcp
+```
+
+Enter your Onshape API key and secret when asked, then restart Claude.
+If you already installed the upstream plugin, first run
+`claude plugin marketplace remove jarvis-onshape-mcp`.
+
+**Get the latest:** `claude plugin marketplace update jarvis-onshape-mcp`, then
+`claude plugin update jarvis-onshape-mcp@jarvis-onshape-mcp`, then restart Claude.
+
+**Contributing:** work on a branch, open a PR into `main`, and bump `version`
+in `.claude-plugin/plugin.json` so installs pick up the change. Everyone
+installs from `main`.
+
 ## What you get
 
 - **Truth-telling on every mutation.** Every tool returns `{ok, status,

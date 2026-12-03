@@ -157,8 +157,46 @@ def serialize_entity_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
             "y": py,
             "isConstruction": construction,
         }
+    if etype == "spline":
+        # Native control-point B-spline (local addition). Clamped knots in [0,1].
+        # spec: {"type":"spline","id":..,"control_points":[[x,y],...],
+        #        "degree":3, "knots":[...]}   (knots optional: uniform clamped)
+        cps = spec.get("control_points") or []
+        degree = int(spec.get("degree", 3))
+        n = len(cps)
+        if n < degree + 1:
+            raise ValueError(f"spline {entity_id!r} needs at least degree+1 control points")
+        knots = spec.get("knots")
+        if not knots:
+            inner = n - degree - 1
+            knots = [0.0] * (degree + 1) + [(i + 1) / (inner + 1) for i in range(inner)] + [1.0] * (degree + 1)
+        if len(knots) != n + degree + 1:
+            raise ValueError(f"spline {entity_id!r}: expected {n + degree + 1} knots, got {len(knots)}")
+        flat: List[float] = []
+        for p in cps:
+            flat += [_to_meters(p[0]), _to_meters(p[1])]
+        return {
+            "btType": "BTMSketchCurveSegment-155",
+            "entityId": entity_id,
+            "startPointId": f"{entity_id}.start",
+            "endPointId": f"{entity_id}.end",
+            "startParam": float(knots[0]),
+            "endParam": float(knots[-1]),
+            "geometry": {
+                "btType": "BTCurveGeometryControlPointSpline-2197",
+                "degree": degree,
+                "isBezier": False,
+                "isPeriodic": False,
+                "isRational": False,
+                "controlPointCount": n,
+                "controlPoints": flat,
+                "knots": [float(k) for k in knots],
+            },
+            "centerId": "",
+            "isConstruction": construction,
+        }
     raise ValueError(
-        f"Unknown entity type {etype!r}. Supported: line, circle, arc, point."
+        f"Unknown entity type {etype!r}. Supported: line, circle, arc, point, spline."
     )
 
 
@@ -1185,6 +1223,21 @@ class SketchBuilder:
                 "Use PartStudioManager.get_plane_id() to obtain the correct plane ID."
             )
 
+        # Local patch: a feature id (e.g. a cPlane's "FrATX7aNN47hclC_1") is not a
+        # deterministic entity id; reference the face that feature created instead.
+        if "_" in final_plane_id or len(final_plane_id) > 8:
+            plane_query = {
+                "btType": "BTMIndividualCreatedByQuery-137",
+                "featureId": final_plane_id,
+                "entityType": "FACE",
+                "bodyType": "SHEET",
+            }
+        else:
+            plane_query = {
+                "btType": "BTMIndividualQuery-138",
+                "deterministicIds": [final_plane_id],
+            }
+
         # Build the feature in proper BTMSketch-151 format
         return {
             "feature": {
@@ -1195,12 +1248,7 @@ class SketchBuilder:
                 "parameters": [
                     {
                         "btType": "BTMParameterQueryList-148",
-                        "queries": [
-                            {
-                                "btType": "BTMIndividualQuery-138",
-                                "deterministicIds": [final_plane_id],
-                            }
-                        ],
+                        "queries": [plane_query],
                         "parameterId": "sketchPlane",
                     }
                 ],
