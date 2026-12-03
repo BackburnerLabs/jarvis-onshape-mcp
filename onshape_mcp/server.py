@@ -3202,7 +3202,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         try:
             element_type = arguments.get("elementType", "PARTSTUDIO")
             if element_type == "ASSEMBLY" and arguments.get("deleteInstance"):
-                # [pedestal-patch] featureId is the instance (node) id.
+                # [bbl-patch] featureId is the instance (node) id.
                 await assembly_manager.delete_instance(
                     arguments["documentId"], arguments["workspaceId"], arguments["elementId"], arguments["featureId"],
                 )
@@ -3619,7 +3619,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
     elif name == "get_assembly":
         try:
             if arguments.get("raw"):
-                # [pedestal-patch] raw definition dump: instances, top-level
+                # [bbl-patch] raw definition dump: instances, top-level
                 # occurrence transforms, mate features with matedCS.
                 raw_data = await assembly_manager.get_assembly_definition(
                     document_id=arguments["documentId"],
@@ -3949,7 +3949,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
     elif name == "create_fastened_mate":
         try:
             if arguments.get("firstConnectorId") and arguments.get("secondConnectorId"):
-                # [pedestal-patch] mate two existing mate connectors (any
+                # [bbl-patch] mate two existing mate connectors (any
                 # assembly feature id, e.g. explicit connectors on nested
                 # occurrences or on the assembly origin).
                 mb = MateBuilder(name=arguments.get("name", "Fastened mate"), mate_type=MateType.FASTENED)
@@ -4034,16 +4034,16 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "create_mate_connector":
         try:
-            if isinstance(arguments.get("occurrencePath"), str):  # [pedestal-patch] untyped extra arg
+            if isinstance(arguments.get("occurrencePath"), str):  # [bbl-patch] untyped extra arg
                 arguments["occurrencePath"] = json.loads(arguments["occurrencePath"])
             mc = MateConnectorBuilder(
                 name=arguments.get("name", "Mate connector"),
                 face_id=arguments["faceId"],
                 occurrence_path=arguments.get("occurrencePath") or [arguments["instanceId"]],
             )
-            if arguments.get("inferenceType"):  # [pedestal-patch]
+            if arguments.get("inferenceType"):  # [bbl-patch]
                 mc.inference_type = arguments["inferenceType"]
-            if arguments.get("onOrigin"):  # [pedestal-patch] connector on an Origin
+            if arguments.get("onOrigin"):  # [bbl-patch] connector on an Origin
                 mc.origin_query = {
                     "btType": "BTMFeatureQueryWithOccurrence-157",
                     "path": arguments.get("occurrencePath") or [],
@@ -4982,7 +4982,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
             features = result.get("features", [])
             feature_states = result.get("featureStates", {})
-            if arguments.get("raw"):  # [pedestal-patch]
+            if arguments.get("raw"):  # [bbl-patch]
                 return [TextContent(type="text", text=json.dumps({"features": features, "featureStates": feature_states}, indent=1))]
 
             if not features:
