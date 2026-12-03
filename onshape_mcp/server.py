@@ -63,6 +63,10 @@ from .builders.pattern import LinearPatternBuilder, CircularPatternBuilder
 from .builders.boolean import BooleanBuilder, BooleanType
 from .analysis.interference import check_assembly_interference, format_interference_result
 from .analysis.positioning import get_assembly_positions, set_absolute_position, align_to_face
+from .analysis.occurrences import flatten_occurrences, format_compact, format_grouped, group_by_part
+from .builders.assembly_feature import build_assembly_feature, build_assembly_group
+from .analysis.instance_array import placement_matrix, resolve_placements
+from .api.metadata import PartMetadataManager
 
 # Configure loguru to output to stderr
 logger.remove()  # Remove default handler
@@ -134,10 +138,16 @@ list_entities, or from create_offset_plane).
 
 ### Assembly
 - create_assembly / add_assembly_instance
+- add_assembly_instances — N positioned instances of one part in one call (Onshape's API cannot create assembly patterns; repeats are instances of the same part)
 - create_fastened_mate / _revolute_mate / _cylindrical_mate / _slider_mate / _mate_connector
+- create_assembly_group — rigid Group of instances (one feature instead of N-1 fastened mates)
+- create_assembly_feature — any assembly feature from typed params (occurrence queries)
 - transform_instance / set_instance_position / align_instance_to_face
-- get_assembly / get_assembly_features / get_assembly_positions
+- get_assembly (compact:true / groupByPart:true for world positions at every depth) / get_assembly_features (raw:true) / get_assembly_positions
 - check_assembly_interference
+
+### Part properties
+- set_part_properties — name, part number, description, vendor via the metadata API
 - export_assembly / export_part_studio (STL / STEP / GLTF / …)
 
 ### FeatureScript
@@ -179,6 +189,7 @@ entity_manager = EntityManager(client)
 measurement_manager = MeasurementManager(client)
 describe_manager = DescribeManager(client)
 custom_feature_manager = CustomFeatureManager(client)
+part_metadata_manager = PartMetadataManager(client)
 
 
 @app.list_tools()
@@ -685,13 +696,27 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="get_assembly",
-            description="Get assembly structure including instances and occurrences",
+            description=(
+                "Get assembly structure. Default: the top-level instance list. "
+                "For WORLD positions of every part at any nesting depth (one REST call, "
+                "no export), pass `compact: true` -- one line per part occurrence: "
+                "path names | partId | origin mm | rotation. `groupByPart: true` instead "
+                "groups identical parts with a count and their placements (best for "
+                "cataloguing large models). `raw: true` dumps the definition JSON "
+                "(instances, occurrence transforms to `rawDepth`, mate features)."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
                     "elementId": {"type": "string", "description": "Assembly element ID"},
+                    "compact": {"type": "boolean", "description": "One line per part occurrence with world origin (mm) and rotation, all nesting depths."},
+                    "groupByPart": {"type": "boolean", "description": "Group occurrences by unique part: count + placements."},
+                    "maxRows": {"type": "integer", "description": "compact: max rows (default 2000); groupByPart: max placements listed per part (default 50)."},
+                    "raw": {"type": "boolean", "description": "Dump the raw definition JSON (verbose)."},
+                    "rawDepth": {"type": "integer", "default": 1, "description": "raw: include occurrences up to this path depth."},
+                    "rawSubAssemblies": {"type": "boolean", "description": "raw: also dump sub-assembly instances and features."},
                 },
                 "required": ["documentId", "workspaceId", "elementId"],
             },
@@ -1908,8 +1933,115 @@ async def list_tools() -> list[Tool]:
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
                     "elementId": {"type": "string", "description": "Assembly element ID"},
+                    "raw": {"type": "boolean", "description": "Dump the full feature JSON (use to read the parameter ids of a feature made in the UI)."},
                 },
                 "required": ["documentId", "workspaceId", "elementId"],
+            },
+        ),
+        Tool(
+            name="add_assembly_instances",
+            description=(
+                "Insert N instances of ONE part (or sub-assembly) and position each, in one call. "
+                "Use for repeated parts: every copy is an instance of the same part, so the BOM "
+                "shows one line with a quantity (Onshape's API cannot create assembly patterns). "
+                "Give `placements` [{x,y,z, axis?:'X'|'Y'|'Z', angleDeg?}] (bare numbers mm; "
+                "rotation about the part origin, applied before the translation) or `count` + "
+                "`start` [x,y,z] + `step` [dx,dy,dz] (+ optional axis/angleDeg for all). "
+                "Returns the new instance ids in placement order."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Assembly element ID"},
+                    "partStudioElementId": {"type": "string", "description": "Part Studio (or Assembly) element to insert from"},
+                    "partId": {"type": "string", "description": "Part to insert. Omit with isAssembly for a sub-assembly."},
+                    "isAssembly": {"type": "boolean", "default": False},
+                    "placements": {"type": "array", "items": {"type": "object"}},
+                    "count": {"type": "integer"},
+                    "start": {"type": "array", "items": {"type": ["number", "string"]}},
+                    "step": {"type": "array", "items": {"type": ["number", "string"]}},
+                    "axis": {"type": "string", "enum": ["X", "Y", "Z"]},
+                    "angleDeg": {"type": "number"},
+                },
+                "required": ["documentId", "workspaceId", "elementId", "partStudioElementId"],
+            },
+        ),
+        Tool(
+            name="create_assembly_group",
+            description=(
+                "Rigidly Group two or more assembly instances (Onshape Group feature) so they "
+                "move as one body -- e.g. a stack of spacers with its follower, or a weldment's "
+                "plates. One feature instead of N-1 fastened mates. Returns the standard "
+                "{ok, status, feature_id} contract."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Assembly element ID"},
+                    "instanceIds": {"type": "array", "items": {"type": "string"}, "minItems": 2, "description": "Top-level instance ids."},
+                    "name": {"type": "string", "default": "Group"},
+                },
+                "required": ["documentId", "workspaceId", "elementId", "instanceIds"],
+            },
+        ),
+        Tool(
+            name="create_assembly_feature",
+            description=(
+                "Create ANY assembly feature by featureType from a typed parameter list -- "
+                "the assembly counterpart of create_native_feature. Parameter items as in "
+                "create_native_feature, plus {id, type:'occurrenceQuery', queries:[OQ]} where "
+                "OQ is {occurrence:[instId,...]} (whole instance) | {occurrence:[...], "
+                "deterministicIds:[...]} (faces/edges) | {occurrence:[...], deterministicIds:[...], "
+                "inference:'CENTROID'} | {mateConnector: featureId}. Use get_assembly_features "
+                "raw:true on a feature built in the UI to learn its featureType, btType and "
+                "parameter ids. Returns the standard {ok, status, feature_id} contract."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Assembly element ID"},
+                    "featureType": {"type": "string"},
+                    "btType": {"type": "string", "default": "BTMFeature-134", "description": "e.g. BTMMate-64, BTMMateConnector-66, BTMAssemblyPatternFeature-1974"},
+                    "name": {"type": "string"},
+                    "parameters": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["documentId", "workspaceId", "elementId", "featureType", "name", "parameters"],
+            },
+        ),
+        Tool(
+            name="set_part_properties",
+            description=(
+                "Set part properties (name, part number, description, vendor, ...) on one or "
+                "more parts of a Part Studio through Onshape's metadata API. `parts` is a list "
+                "of {partId, properties:{name?, partNumber?, description?, vendor?, <any "
+                "property display name>: value}}. Unknown or read-only properties are reported, "
+                "not fatal. Material is not settable here (use FeatureScript setProperty)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Part Studio element ID"},
+                    "parts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "partId": {"type": "string"},
+                                "properties": {"type": "object"},
+                            },
+                            "required": ["partId", "properties"],
+                        },
+                    },
+                },
+                "required": ["documentId", "workspaceId", "elementId", "parts"],
             },
         ),
         Tool(
@@ -3618,6 +3750,21 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "get_assembly":
         try:
+            if arguments.get("compact") or arguments.get("groupByPart"):
+                # [bbl-patch] compact world-space occurrence table.
+                definition = await assembly_manager.get_assembly_definition(
+                    document_id=arguments["documentId"],
+                    workspace_id=arguments["workspaceId"],
+                    element_id=arguments["elementId"],
+                )
+                rows = flatten_occurrences(definition)
+                if arguments.get("groupByPart"):
+                    text = format_grouped(
+                        group_by_part(rows), max_placements=int(arguments.get("maxRows", 50))
+                    )
+                else:
+                    text = format_compact(rows, max_rows=int(arguments.get("maxRows", 2000)))
+                return [TextContent(type="text", text=text)]
             if arguments.get("raw"):
                 # [bbl-patch] raw definition dump: instances, top-level
                 # occurrence transforms, mate features with matedCS.
@@ -4971,6 +5118,90 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             return [TextContent(type="text", text=f"Error getting body details: API returned {e.response.status_code}.")]
         except Exception as e:
             return [TextContent(type="text", text=f"Error getting body details: {str(e)}")]
+
+    elif name in ("create_assembly_group", "create_assembly_feature"):
+        # [bbl-patch]
+        try:
+            if name == "create_assembly_group":
+                payload = build_assembly_group(
+                    arguments.get("name", "Group"), [[i] for i in arguments["instanceIds"]]
+                )
+            else:
+                payload = build_assembly_feature(
+                    arguments["featureType"], arguments["name"], arguments["parameters"],
+                    bt_type=arguments.get("btType", "BTMFeature-134"),
+                )
+            result = await apply_assembly_feature_and_check(
+                client,
+                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                payload,
+            )
+            return [TextContent(type="text", text=_feature_apply_json(result, tool_name=name))]
+        except httpx.HTTPStatusError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
+        except Exception as e:
+            logger.exception(f"Unexpected error in {name}")
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+
+    elif name == "add_assembly_instances":
+        # [bbl-patch] N instances of one part, each positioned absolutely.
+        doc_id, ws_id, asm_eid = arguments["documentId"], arguments["workspaceId"], arguments["elementId"]
+        try:
+            placements = resolve_placements(arguments)
+            matrices = [placement_matrix(p) for p in placements]
+            before = await assembly_manager.get_assembly_definition(doc_id, ws_id, asm_eid)
+            before_ids = {i.get("id") for i in before.get("rootAssembly", {}).get("instances", [])}
+            for _ in placements:
+                await assembly_manager.add_instance(
+                    document_id=doc_id, workspace_id=ws_id, element_id=asm_eid,
+                    part_studio_element_id=arguments["partStudioElementId"],
+                    part_id=arguments.get("partId"),
+                    is_assembly=arguments.get("isAssembly", False),
+                )
+            after = await assembly_manager.get_assembly_definition(doc_id, ws_id, asm_eid)
+            # Onshape appends new instances in insertion order.
+            new_ids = [i.get("id") for i in after.get("rootAssembly", {}).get("instances", [])
+                       if i.get("id") not in before_ids]
+            positioned = []
+            for inst_id, matrix in zip(new_ids, matrices):
+                await assembly_manager.transform_occurrences(
+                    doc_id, ws_id, asm_eid,
+                    [{"path": [inst_id], "transform": matrix}], is_relative=False,
+                )
+                positioned.append(inst_id)
+            ok = len(positioned) == len(placements)
+            payload = {
+                "ok": ok,
+                "status": "OK" if ok else "WARNING",
+                "requested": len(placements),
+                "instance_ids": positioned,
+                "error_message": None if ok else (
+                    f"Inserted {len(new_ids)} new instance(s) for {len(placements)} placement(s); "
+                    "check get_assembly compact:true"),
+                "tool": name,
+            }
+            return [TextContent(type="text", text=json.dumps(payload, indent=1))]
+        except httpx.HTTPStatusError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
+        except Exception as e:
+            logger.exception("Unexpected error in add_assembly_instances")
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+
+    elif name == "set_part_properties":
+        # [bbl-patch]
+        results = []
+        for part in arguments["parts"]:
+            try:
+                results.append(await part_metadata_manager.set(
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                    part["partId"], part["properties"],
+                ))
+            except httpx.HTTPStatusError as e:
+                results.append({"partId": part["partId"], "error": f"HTTP {e.response.status_code}: {e.response.text[:300]}"})
+            except Exception as e:  # noqa: BLE001
+                results.append({"partId": part["partId"], "error": str(e)})
+        ok = all("error" not in r and not r.get("unknown") for r in results)
+        return [TextContent(type="text", text=json.dumps({"ok": ok, "results": results}, indent=1))]
 
     elif name == "get_assembly_features":
         try:
