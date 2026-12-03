@@ -55,6 +55,8 @@ from .builders.mate import MateBuilder, MateConnectorBuilder, MateType, build_tr
 from .builders.fillet import FilletBuilder
 from .builders.chamfer import ChamferBuilder, ChamferType
 from .builders.shell import ShellBuilder
+from .builders.loft import LoftBuilder
+from .builders.native_feature import build_native_feature
 from .builders.offset_plane import OffsetPlaneBuilder
 from .builders.revolve import RevolveBuilder, RevolveType
 from .builders.pattern import LinearPatternBuilder, CircularPatternBuilder
@@ -1206,6 +1208,7 @@ async def list_tools() -> list[Tool]:
                                         "line",
                                         "arc",
                                         "point",
+                                        "spline",
                                     ],
                                 },
                                 "id": {"type": "string"},
@@ -1445,6 +1448,76 @@ async def list_tools() -> list[Tool]:
                     "variableDistance": {"type": "string", "description": "Optional variable name for distance"},
                 },
                 "required": ["documentId", "workspaceId", "elementId", "distance", "edgeIds"],
+            },
+        ),
+        Tool(
+            name="create_native_feature",
+            description=(
+                "Create ANY standard Onshape Part Studio feature by its featureType "
+                "(e.g. projectCurves, thicken, loft, fitSpline, fillet) from a typed "
+                "parameter list. Parameter items: {id,type:'enum',enumName,value} | "
+                "{id,type:'quantity',expression:'1 mm'} | {id,type:'boolean',value} | "
+                "{id,type:'string',value} | {id,type:'query',queries:[Q]} | "
+                "{id,type:'array',items:[[param,...],...]}. Query Q: "
+                "{sketchRegions:sketchFeatureId} | {createdBy:featureId, entityType:EDGE|FACE|BODY|VERTEX} | "
+                "{deterministicIds:[...]}. Omitted parameters take Onshape defaults. "
+                "Returns the standard {ok, status, feature_id, changes?} contract."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Part Studio element ID"},
+                    "featureType": {"type": "string", "description": "Onshape std feature type, e.g. projectCurves"},
+                    "name": {"type": "string", "description": "Feature name shown in the tree"},
+                    "parameters": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["documentId", "workspaceId", "elementId", "featureType", "name", "parameters"],
+            },
+        ),
+        Tool(
+            name="create_loft",
+            description=(
+                "Create a native Onshape Loft between two or more profiles, in order. "
+                "Each profile is {sketchFeatureId} (all regions of that sketch) or "
+                "{faceId} (a planar face from `list_entities`). Optional `guideSketchIds` "
+                "are sketches whose edges steer the loft. bodyType SOLID (default) or "
+                "SURFACE; operationType NEW / ADD / REMOVE / INTERSECT (solids only). "
+                "Returns the standard {ok, status, feature_id, changes?} contract."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string", "description": "Document ID"},
+                    "workspaceId": {"type": "string", "description": "Workspace ID"},
+                    "elementId": {"type": "string", "description": "Part Studio element ID"},
+                    "name": {"type": "string", "description": "Loft name", "default": "Loft"},
+                    "profiles": {
+                        "type": "array",
+                        "minItems": 2,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "sketchFeatureId": {"type": "string"},
+                                "faceId": {"type": "string"},
+                            },
+                        },
+                        "description": "Ordered profiles: each {sketchFeatureId} or {faceId}.",
+                    },
+                    "guideSketchIds": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional sketch feature IDs used as guide curves.",
+                    },
+                    "operationType": {
+                        "type": "string",
+                        "enum": ["NEW", "ADD", "REMOVE", "INTERSECT"],
+                        "default": "NEW",
+                    },
+                    "bodyType": {"type": "string", "enum": ["SOLID", "SURFACE"], "default": "SOLID"},
+                },
+                "required": ["documentId", "workspaceId", "elementId", "profiles"],
             },
         ),
         Tool(
@@ -3128,7 +3201,12 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
     elif name == "delete_feature":
         try:
             element_type = arguments.get("elementType", "PARTSTUDIO")
-            if element_type == "ASSEMBLY":
+            if element_type == "ASSEMBLY" and arguments.get("deleteInstance"):
+                # [pedestal-patch] featureId is the instance (node) id.
+                await assembly_manager.delete_instance(
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"], arguments["featureId"],
+                )
+            elif element_type == "ASSEMBLY":
                 await assembly_manager.delete_feature(
                     arguments["documentId"], arguments["workspaceId"], arguments["elementId"], arguments["featureId"],
                 )
@@ -3540,6 +3618,33 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "get_assembly":
         try:
+            if arguments.get("raw"):
+                # [pedestal-patch] raw definition dump: instances, top-level
+                # occurrence transforms, mate features with matedCS.
+                raw_data = await assembly_manager.get_assembly_definition(
+                    document_id=arguments["documentId"],
+                    workspace_id=arguments["workspaceId"],
+                    element_id=arguments["elementId"],
+                    params={"includeMateFeatures": "true", "includeMateConnectors": "true"},
+                )
+                ra = raw_data.get("rootAssembly", {})
+                depth = int(arguments.get("rawDepth", 1))
+                out = {
+                    "instances": [
+                        {k: i.get(k) for k in ("id", "name", "type", "elementId", "documentId", "partId", "suppressed")}
+                        for i in ra.get("instances", [])
+                    ],
+                    "occurrences": [o for o in ra.get("occurrences", []) if len(o.get("path", [])) <= depth],
+                    "features": ra.get("features", []),
+                }
+                if arguments.get("rawSubAssemblies"):
+                    out["subAssemblies"] = [
+                        {"elementId": sa.get("elementId"),
+                         "instances": [{k: i.get(k) for k in ("id", "name", "type", "elementId", "partId")} for i in sa.get("instances", [])],
+                         "features": sa.get("features", [])}
+                        for sa in raw_data.get("subAssemblies", [])
+                    ]
+                return [TextContent(type="text", text=json.dumps(out, indent=1))]
             assembly_data = await assembly_manager.get_assembly_definition(
                 document_id=arguments["documentId"],
                 workspace_id=arguments["workspaceId"],
@@ -3843,6 +3948,17 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "create_fastened_mate":
         try:
+            if arguments.get("firstConnectorId") and arguments.get("secondConnectorId"):
+                # [pedestal-patch] mate two existing mate connectors (any
+                # assembly feature id, e.g. explicit connectors on nested
+                # occurrences or on the assembly origin).
+                mb = MateBuilder(name=arguments.get("name", "Fastened mate"), mate_type=MateType.FASTENED)
+                mb.set_first_connector(arguments["firstConnectorId"])
+                mb.set_second_connector(arguments["secondConnectorId"])
+                mate_result = await apply_assembly_feature_and_check(
+                    client, arguments["documentId"], arguments["workspaceId"], arguments["elementId"], mb.build(),
+                )
+                return [TextContent(type="text", text=_feature_apply_json(mate_result, tool_name=name))]
             mate_result = await _create_mate(
                 client,
                 arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
@@ -3918,11 +4034,22 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "create_mate_connector":
         try:
+            if isinstance(arguments.get("occurrencePath"), str):  # [pedestal-patch] untyped extra arg
+                arguments["occurrencePath"] = json.loads(arguments["occurrencePath"])
             mc = MateConnectorBuilder(
                 name=arguments.get("name", "Mate connector"),
                 face_id=arguments["faceId"],
-                occurrence_path=[arguments["instanceId"]],
+                occurrence_path=arguments.get("occurrencePath") or [arguments["instanceId"]],
             )
+            if arguments.get("inferenceType"):  # [pedestal-patch]
+                mc.inference_type = arguments["inferenceType"]
+            if arguments.get("onOrigin"):  # [pedestal-patch] connector on an Origin
+                mc.origin_query = {
+                    "btType": "BTMFeatureQueryWithOccurrence-157",
+                    "path": arguments.get("occurrencePath") or [],
+                    "featureId": "Origin",
+                    "queryData": "ORIGIN_Z",
+                }
             if arguments.get("flipPrimary"):
                 mc.set_flip_primary(True)
             secondary = arguments.get("secondaryAxisType")
@@ -4344,6 +4471,53 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
         except Exception as e:
             logger.exception("Unexpected error creating chamfer")
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+
+    elif name == "create_native_feature":
+        try:
+            payload = build_native_feature(
+                arguments["featureType"], arguments["name"], arguments["parameters"]
+            )
+            result = await apply_feature_and_check(
+                client,
+                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                payload,
+                track_changes=bool(arguments.get("trackChanges", True)),
+            )
+            return [TextContent(type="text", text=_feature_apply_json(result, tool_name=name))]
+        except httpx.HTTPStatusError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
+        except Exception as e:
+            logger.exception("Unexpected error creating native feature")
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+
+    elif name == "create_loft":
+        try:
+            loft = LoftBuilder(
+                name=arguments.get("name", "Loft"),
+                operation_type=arguments.get("operationType", "NEW"),
+                body_type=arguments.get("bodyType", "SOLID"),
+            )
+            for p in arguments["profiles"]:
+                if p.get("sketchFeatureId"):
+                    loft.add_sketch_profile(p["sketchFeatureId"])
+                elif p.get("faceId"):
+                    loft.add_face_profile(p["faceId"])
+                else:
+                    raise ValueError("Each profile needs sketchFeatureId or faceId")
+            for g in arguments.get("guideSketchIds") or []:
+                loft.add_sketch_guide(g)
+            result = await apply_feature_and_check(
+                client,
+                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                loft.build(),
+                track_changes=bool(arguments.get("trackChanges", True)),
+            )
+            return [TextContent(type="text", text=_feature_apply_json(result, tool_name=name))]
+        except httpx.HTTPStatusError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
+        except Exception as e:
+            logger.exception("Unexpected error creating loft")
             return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
 
     elif name == "create_shell":
@@ -4808,6 +4982,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
             features = result.get("features", [])
             feature_states = result.get("featureStates", {})
+            if arguments.get("raw"):  # [pedestal-patch]
+                return [TextContent(type="text", text=json.dumps({"features": features, "featureStates": feature_states}, indent=1))]
 
             if not features:
                 return [TextContent(type="text", text="No features found in assembly.")]

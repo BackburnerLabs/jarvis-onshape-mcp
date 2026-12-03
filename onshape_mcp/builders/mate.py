@@ -177,10 +177,10 @@ class MateConnectorBuilder:
             {
                 "btType": "BTMParameterQueryWithOccurrenceList-67",
                 "parameterId": "originQuery",
-                "queries": [
+                "queries": [getattr(self, "origin_query", None) or
                     {
                         "btType": "BTMInferenceQueryWithOccurrence-1083",
-                        "inferenceType": "CENTROID",
+                        "inferenceType": getattr(self, "inference_type", "CENTROID"),
                         "path": self.occurrence_path or [],
                         "deterministicIds": [self.face_id] if self.face_id else [],
                     }

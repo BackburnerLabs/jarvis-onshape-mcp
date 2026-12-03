@@ -176,6 +176,15 @@ class OnshapeClient:
         }
 
         self._ensure_client()
+        # Local patch: Onshape now rejects "libraryRelationType": "NONE" on feature
+        # parameters (BTWeirdStringValueException). Drop the key everywhere.
+        def _strip_lrt(obj):
+            if isinstance(obj, dict):
+                return {k: _strip_lrt(v) for k, v in obj.items() if k != "libraryRelationType"}
+            if isinstance(obj, list):
+                return [_strip_lrt(v) for v in obj]
+            return obj
+        data = _strip_lrt(data)
         logger.debug(f"POST {url} with params: {self._sanitize_for_logging(params)}")
         logger.debug(f"POST {url} data: {self._sanitize_for_logging(data, max_length=1000)}")
         response = await self._client.post(url, json=data, params=params, headers=headers)
@@ -191,6 +200,12 @@ class OnshapeClient:
                 logger.error(
                     f"POST {url} failed with status {response.status_code}: {response.text[:500]}"
                 )
+            # Local debug patch: surface Onshape's error body in the raised message.
+            raise httpx.HTTPStatusError(
+                f"HTTP {response.status_code} from {url}: {response.text[:2000]}",
+                request=response.request,
+                response=response,
+            )
 
         response.raise_for_status()
         if not response.content:
