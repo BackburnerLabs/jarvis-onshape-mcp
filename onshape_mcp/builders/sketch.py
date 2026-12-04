@@ -17,6 +17,20 @@ LengthLike = Union[float, int, str]
 AngleLike = Union[float, int, str]
 
 
+
+def _ccw_arc_params(start: float, end: float) -> tuple:
+    """(startParam, endParam) with endParam > startParam. [bbl-patch]
+
+    The arc runs CCW from `start` to `end` (radians). Onshape wants
+    endParam > startParam; an arc given as 300 deg -> 30 deg (end < start)
+    is the 90 deg CCW arc through 0, so endParam becomes start + sweep.
+    Equal angles are left alone.
+    """
+    sweep = (end - start) % (2.0 * math.pi)
+    if sweep == 0.0:
+        return start, end
+    return start, start + sweep
+
 def _to_meters(v: LengthLike) -> float:
     """Parse a user-facing length value to meters."""
     return parse_length(v).meters
@@ -128,6 +142,7 @@ def serialize_entity_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
         sweep_ccw = (end_angle - start_angle) % (2.0 * math.pi)
         if short_arc and sweep_ccw > math.pi:
             start_angle, end_angle = end_angle, start_angle
+        start_angle, end_angle = _ccw_arc_params(start_angle, end_angle)  # [bbl-patch]
         return {
             "btType": "BTMSketchCurveSegment-155",
             "entityId": entity_id,
@@ -979,8 +994,9 @@ class SketchBuilder:
         cx_m, cy_m = _to_meters(cx), _to_meters(cy)
         radius_m = _to_meters(radius)
 
-        start_rad = _to_radians(start_angle)
-        end_rad = _to_radians(end_angle)
+        start_rad, end_rad = _ccw_arc_params(  # [bbl-patch]
+            _to_radians(start_angle), _to_radians(end_angle)
+        )
 
         arc_id = self._generate_entity_id("arc")
 

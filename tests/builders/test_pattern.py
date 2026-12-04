@@ -87,15 +87,17 @@ class TestLinearPatternBuilder:
         result = lp.build()
         params = result["feature"]["parameters"]
 
-        entities = next(p for p in params if p["parameterId"] == "entities")
-        assert entities["queries"][0]["deterministicIds"] == ["f1", "f2"]
+        feats = next(p for p in params if p["parameterId"] == "instanceFunction")
+        assert feats["btType"] == "BTMParameterFeatureList-1749"
+        assert feats["featureIds"] == ["f1", "f2"]
+        assert not any(p["parameterId"] == "entities" for p in params)
 
     def test_build_direction_uses_edge_id(self):
         lp = LinearPatternBuilder(direction_edge_id="JHl")
         lp.add_feature("f1")
         result = lp.build()
         params = result["feature"]["parameters"]
-        dir_param = next(p for p in params if p["parameterId"] == "directionQuery")
+        dir_param = next(p for p in params if p["parameterId"] == "directionOne")
         assert dir_param["queries"][0]["deterministicIds"] == ["JHl"]
 
     def test_build_without_direction_edge_raises(self):
@@ -109,8 +111,16 @@ class TestLinearPatternBuilder:
         lp.add_feature("f1").set_direction_edge("JHl")
         result = lp.build()
         params = result["feature"]["parameters"]
-        dir_param = next(p for p in params if p["parameterId"] == "directionQuery")
+        dir_param = next(p for p in params if p["parameterId"] == "directionOne")
         assert dir_param["queries"][0]["deterministicIds"] == ["JHl"]
+
+    def test_build_opposite_direction(self):
+        for flag in (False, True):
+            lp = LinearPatternBuilder(direction_edge_id="E", opposite_direction=flag)
+            lp.add_feature("f1")
+            params = lp.build()["feature"]["parameters"]
+            opp = next(p for p in params if p["parameterId"] == "oppositeDirection")
+            assert opp["value"] is flag
 
     def test_build_distance_without_variable(self):
         """Bare numbers default to mm; value is meters."""
@@ -217,7 +227,7 @@ class TestCircularPatternBuilder:
             cp.build()
 
     def test_build_structure(self):
-        cp = CircularPatternBuilder(name="TestCP")
+        cp = CircularPatternBuilder(name="TestCP", axis_edge_id="A")
         cp.add_feature("f1")
         result = cp.build()
 
@@ -227,17 +237,25 @@ class TestCircularPatternBuilder:
         assert feature["featureType"] == "circularPattern"
         assert feature["name"] == "TestCP"
 
-    def test_build_axis_mapping(self):
-        for axis, expected in [("X", "RIGHT"), ("Y", "TOP"), ("Z", "FRONT")]:
-            cp = CircularPatternBuilder()
-            cp.add_feature("f1").set_axis(axis)
-            result = cp.build()
-            params = result["feature"]["parameters"]
-            axis_param = next(p for p in params if p["parameterId"] == "axisQuery")
-            assert expected in axis_param["queries"][0]["queryString"]
+    def test_build_axis_uses_edge_id(self):
+        cp = CircularPatternBuilder(axis_edge_id="JHl", opposite_direction=True)
+        cp.add_feature("f1")
+        params = cp.build()["feature"]["parameters"]
+        axis_param = next(p for p in params if p["parameterId"] == "axis")
+        assert axis_param["queries"][0]["deterministicIds"] == ["JHl"]
+        feats = next(p for p in params if p["parameterId"] == "instanceFunction")
+        assert feats["featureIds"] == ["f1"]
+        opp = next(p for p in params if p["parameterId"] == "oppositeDirection")
+        assert opp["value"] is True
+
+    def test_build_without_axis_edge_raises(self):
+        cp = CircularPatternBuilder()
+        cp.add_feature("f1")
+        with pytest.raises(ValueError, match="axis_edge_id"):
+            cp.build()
 
     def test_build_angle_without_variable(self):
-        cp = CircularPatternBuilder()
+        cp = CircularPatternBuilder(axis_edge_id="A")
         cp.add_feature("f1")
         result = cp.build()
         params = result["feature"]["parameters"]
@@ -246,7 +264,7 @@ class TestCircularPatternBuilder:
         assert angle["expression"] == "360.0 deg"
 
     def test_build_angle_with_variable(self):
-        cp = CircularPatternBuilder()
+        cp = CircularPatternBuilder(axis_edge_id="A")
         cp.set_angle(180.0, variable_name="ang")
         cp.add_feature("f1")
         result = cp.build()
@@ -256,7 +274,7 @@ class TestCircularPatternBuilder:
         assert angle["expression"] == "#ang"
 
     def test_build_count_parameter(self):
-        cp = CircularPatternBuilder(count=6)
+        cp = CircularPatternBuilder(count=6, axis_edge_id="A")
         cp.add_feature("f1")
         result = cp.build()
         params = result["feature"]["parameters"]

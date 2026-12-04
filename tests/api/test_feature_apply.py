@@ -325,3 +325,24 @@ async def test_update_needs_params_or_name(onshape_client, updates, name):
         await update_feature_params_and_check(
             onshape_client, "d", "w", "e", "fId", updates, name=name,
         )
+
+
+@pytest.mark.asyncio
+async def test_update_tracks_changes_by_default_but_not_for_rename(onshape_client):
+    """[bbl-patch] parameter updates return a changes diff; a rename alone doesn't."""
+    from unittest.mock import patch
+
+    onshape_client.get = AsyncMock(
+        return_value={"features": [_extrude_feature(depth_expr="10 mm", depth_value=0.01)]}
+    )
+    with patch("onshape_mcp.api.feature_apply.apply_feature_and_check",
+               new=AsyncMock(return_value=None)) as apply:
+        await update_feature_params_and_check(
+            onshape_client, "d", "w", "e", "fId",
+            [{"parameterId": "depth", "expression": "15 mm"}],
+        )
+        assert apply.await_args.kwargs["track_changes"] is True
+        await update_feature_params_and_check(
+            onshape_client, "d", "w", "e", "fId", [], name="Renamed",
+        )
+        assert apply.await_args.kwargs["track_changes"] is False

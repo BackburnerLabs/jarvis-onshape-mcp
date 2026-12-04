@@ -307,6 +307,7 @@ async def update_feature_params_and_check(
     feature_id: str,
     updates: Optional[List[Dict[str, Any]]],
     name: Optional[str] = None,  # [bbl-patch] rename the feature in the tree
+    track_changes: Optional[bool] = None,  # [bbl-patch] None = on unless rename-only
 ) -> FeatureApplyResult:
     """Patch a specific feature's parameters and report the real Onshape status.
 
@@ -330,6 +331,8 @@ async def update_feature_params_and_check(
             (BTMParameterBoolean-144 / BTMParameterEnum-145) just set `value`.
             May be empty when only `name` is given.
         name: Optional new feature name shown in the feature tree.
+        track_changes: Return the geometry `changes` diff like the create
+            tools do. Default: on when `updates` is given, off for a rename.
 
     Returns:
         FeatureApplyResult with the post-update featureStatus. ok=False if the
@@ -415,6 +418,7 @@ async def update_feature_params_and_check(
         {"feature": target},
         operation="update",
         feature_id=feature_id,
+        track_changes=bool(updates) if track_changes is None else bool(track_changes),
     )
 
 

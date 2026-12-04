@@ -14,6 +14,50 @@ class PatternType(Enum):
     FACE = "FACE"
 
 
+def _feature_list_param(feature_ids: List[str]) -> Dict[str, Any]:
+    """Features-to-pattern parameter for patternType FEATURE. [bbl-patch]
+
+    Onshape's std patterns declare it as `definition.instanceFunction is
+    FeatureList` (patternUtils.fs). Feature ids are not entity ids, so a query
+    list under `entities` (the old payload) always regenerated to ERROR.
+    """
+    return {
+        "btType": "BTMParameterFeatureList-1749",
+        "featureIds": list(feature_ids),
+        "parameterId": "instanceFunction",
+        "parameterName": "",
+        "libraryRelationType": "NONE",
+    }
+
+
+def _deterministic_query_param(parameter_id: str, entity_id: str) -> Dict[str, Any]:
+    """A one-entity query parameter by deterministic id. [bbl-patch]"""
+    return {
+        "btType": "BTMParameterQueryList-148",
+        "queries": [
+            {
+                "btType": "BTMIndividualQuery-138",
+                "deterministicIds": [entity_id],
+                "queryStatement": None,
+                "queryString": "",
+            }
+        ],
+        "parameterId": parameter_id,
+        "parameterName": "",
+        "libraryRelationType": "NONE",
+    }
+
+
+def _boolean_param(parameter_id: str, value: bool) -> Dict[str, Any]:
+    return {
+        "btType": "BTMParameterBoolean-144",
+        "value": bool(value),
+        "parameterId": parameter_id,
+        "parameterName": "",
+        "libraryRelationType": "NONE",
+    }
+
+
 class LinearPatternBuilder:
     """Builder for creating Onshape linear pattern features."""
 
@@ -23,6 +67,7 @@ class LinearPatternBuilder:
         distance: Union[float, int, str] = 1.0,
         count: int = 2,
         direction_edge_id: Optional[str] = None,
+        opposite_direction: bool = False,
     ):
         """Initialize linear pattern builder.
 
@@ -44,6 +89,7 @@ class LinearPatternBuilder:
         self.feature_queries: List[str] = []
         self.direction_axis = "X"  # legacy field kept for caller-compat
         self.direction_edge_id: Optional[str] = direction_edge_id
+        self.opposite_direction = opposite_direction  # [bbl-patch]
 
     def set_distance(
         self,
@@ -126,20 +172,8 @@ class LinearPatternBuilder:
                 "id as direction_edge_id."
             )
 
-        return {
-            "btType": "BTMParameterQueryList-148",
-            "queries": [
-                {
-                    "btType": "BTMIndividualQuery-138",
-                    "deterministicIds": [self.direction_edge_id],
-                    "queryStatement": None,
-                    "queryString": "",
-                }
-            ],
-            "parameterId": "directionQuery",
-            "parameterName": "",
-            "libraryRelationType": "NONE",
-        }
+        # [bbl-patch] std linearPattern names this `directionOne`, not directionQuery.
+        return _deterministic_query_param("directionOne", self.direction_edge_id)
 
     def build(self) -> Dict[str, Any]:
         """Build the linear pattern feature JSON.
@@ -170,18 +204,7 @@ class LinearPatternBuilder:
                 "suppressed": False,
                 "namespace": "",
                 "parameters": [
-                    {
-                        "btType": "BTMParameterQueryList-148",
-                        "queries": [
-                            {
-                                "btType": "BTMIndividualQuery-138",
-                                "deterministicIds": self.feature_queries,
-                            }
-                        ],
-                        "parameterId": "entities",
-                        "parameterName": "",
-                        "libraryRelationType": "NONE",
-                    },
+                    _feature_list_param(self.feature_queries),
                     self._build_direction_query(),
                     {
                         "btType": "BTMParameterEnum-145",
@@ -212,6 +235,7 @@ class LinearPatternBuilder:
                         "parameterName": "",
                         "libraryRelationType": "NONE",
                     },
+                    _boolean_param("oppositeDirection", self.opposite_direction),
                 ],
             },
         }
@@ -224,19 +248,26 @@ class CircularPatternBuilder:
         self,
         name: str = "Circular pattern",
         count: int = 4,
+        axis_edge_id: Optional[str] = None,
+        opposite_direction: bool = False,
     ):
         """Initialize circular pattern builder.
 
         Args:
             name: Name of the pattern feature
             count: Total number of instances including the original
+            axis_edge_id: [bbl-patch] Deterministic id of the pattern axis: a
+                line edge, or a cylindrical / conical face. Required to build.
+            opposite_direction: [bbl-patch] Rotate the other way.
         """
         self.name = name
         self.count = count
         self.angle = 360.0
         self.angle_variable: Optional[str] = None
         self.feature_queries: List[str] = []
-        self.axis = "Z"
+        self.axis = "Z"  # legacy field kept for caller-compat
+        self.axis_edge_id: Optional[str] = axis_edge_id
+        self.opposite_direction = opposite_direction
 
     def set_count(self, count: int) -> "CircularPatternBuilder":
         """Set the number of pattern instances.
@@ -289,32 +320,18 @@ class CircularPatternBuilder:
         return self
 
     def _build_axis_query(self) -> Dict[str, Any]:
-        """Build the rotation axis query parameter.
+        """Build the rotation axis query parameter. [bbl-patch]
 
-        Returns:
-            Axis query parameter dictionary
+        std circularPattern names it `axis` (QueryFilterCompound.ALLOWS_AXIS).
+        The old payload queried edges of a datum plane under `axisQuery`;
+        datum planes have no edges, so it always regenerated to ERROR.
         """
-        axis_map = {
-            "X": "RIGHT",
-            "Y": "TOP",
-            "Z": "FRONT",
-        }
-        axis_value = axis_map.get(self.axis, "FRONT")
-
-        return {
-            "btType": "BTMParameterQueryList-148",
-            "queries": [
-                {
-                    "btType": "BTMIndividualQuery-138",
-                    "deterministicIds": [],
-                    "queryStatement": None,
-                    "queryString": f'query = qCreatedBy(makeId("{axis_value}"), EntityType.EDGE);',
-                }
-            ],
-            "parameterId": "axisQuery",
-            "parameterName": "",
-            "libraryRelationType": "NONE",
-        }
+        if not self.axis_edge_id:
+            raise ValueError(
+                "CircularPatternBuilder needs an axis_edge_id: the deterministic id "
+                "of a line edge or a cylindrical face to rotate about (list_entities)."
+            )
+        return _deterministic_query_param("axis", self.axis_edge_id)
 
     def build(self) -> Dict[str, Any]:
         """Build the circular pattern feature JSON.
@@ -341,18 +358,7 @@ class CircularPatternBuilder:
                 "suppressed": False,
                 "namespace": "",
                 "parameters": [
-                    {
-                        "btType": "BTMParameterQueryList-148",
-                        "queries": [
-                            {
-                                "btType": "BTMIndividualQuery-138",
-                                "deterministicIds": self.feature_queries,
-                            }
-                        ],
-                        "parameterId": "entities",
-                        "parameterName": "",
-                        "libraryRelationType": "NONE",
-                    },
+                    _feature_list_param(self.feature_queries),
                     self._build_axis_query(),
                     {
                         "btType": "BTMParameterEnum-145",
@@ -383,6 +389,7 @@ class CircularPatternBuilder:
                         "parameterName": "",
                         "libraryRelationType": "NONE",
                     },
+                    _boolean_param("oppositeDirection", self.opposite_direction),
                 ],
             },
         }

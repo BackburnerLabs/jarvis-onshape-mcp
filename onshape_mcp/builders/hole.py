@@ -75,6 +75,33 @@ def _iso_pitch(size: str, pitch: Optional[Number]) -> float:
     return ISO_COARSE_PITCH[size]
 
 
+def _unified_major(size: str) -> Optional[float]:
+    """Nominal major diameter (mm) of a Unified (ANSI) screw size. [bbl-patch]
+
+    Numbered sizes: #N = 0.060 + 0.013*N in (#0..#12). Fractional sizes like
+    '1/4', '5/16"', '1-1/2'; decimal inches like '0.25'. None if unparseable.
+    """
+    t = size.strip().lower().replace('"', "").replace("in", "").strip()
+    if "/" not in t and t.count("-") == 1:  # "10-24": drop the tpi suffix
+        t = t.split("-")[0]
+    try:
+        if t.startswith("#") or (t.isdigit() and int(t) <= 12 and "/" not in t):
+            n = int(t.lstrip("#"))
+            if 0 <= n <= 12:
+                return round((0.060 + 0.013 * n) * 25.4, 4)
+            return None
+        whole = 0.0
+        if "-" in t:  # 1-1/2
+            w, t = t.split("-", 1)
+            whole = float(w)
+        if "/" in t:
+            num, den = t.split("/", 1)
+            return round((whole + float(num) / float(den)) * 25.4, 4)
+        return round(float(t) * 25.4, 4)
+    except ValueError:
+        return None
+
+
 def _pitch_label(p_mm: float) -> str:
     return f"{p_mm:.2f} mm"
 
@@ -124,7 +151,14 @@ def resolve_standard(
             lookup["engagement"] = engagement
         elif hole_type == "Clearance":
             lookup["fit"] = fit
-        return {"lookup": lookup, "holeDiameter": override, "majorDiameter": override,
+        # [bbl-patch] the thread major is the screw's nominal size, not the drill.
+        major = _unified_major(size) if standard == "ANSI" else None
+        if major is None:
+            major = override
+            if tapped:
+                notes.append(f"thread major for {standard} {size} not tabulated; "
+                             f"using the cut diameter {override:g} mm")
+        return {"lookup": lookup, "holeDiameter": override, "majorDiameter": major,
                 "tapped": tapped, "notes": notes}
 
     if hole_type == "Drilled":

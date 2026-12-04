@@ -508,3 +508,15 @@ class TestSketchBuilderPolygon:
 
         result = sketch.build()
         assert len(result["feature"]["entities"]) == 6
+
+
+def test_arc_end_before_start_is_normalized():
+    """[bbl-patch] 300 deg -> 30 deg is the 90 deg CCW arc: endParam > startParam."""
+    import math
+    from onshape_mcp.builders.sketch import SketchBuilder
+
+    sb = SketchBuilder(plane_id="p")
+    sb.add_arc(center=(0, 0), radius=10, start_angle=300, end_angle=30)
+    arc = sb.entities[-1]
+    assert arc["endParam"] > arc["startParam"]
+    assert arc["endParam"] - arc["startParam"] == pytest.approx(math.radians(90))

@@ -54,6 +54,13 @@ def test_custom_and_ansi_need_diameter():
     r = resolve_standard("ANSI", "Tapped", "1/4", pitch="20 tpi", diameter="0.201 in")
     assert r["lookup"]["pitch"] == "20 tpi"
     assert r["holeDiameter"] == pytest.approx(5.1054)
+    assert r["majorDiameter"] == pytest.approx(6.35)
+
+
+def test_ansi_numbered_size_major():
+    r = resolve_standard("ANSI", "Tapped", "#10", pitch="24 tpi", diameter="0.1495 in")
+    assert r["majorDiameter"] == pytest.approx(4.826)
+    assert r["holeDiameter"] == pytest.approx(3.7973)
 
 
 def test_build_tapped_through_hole_payload():

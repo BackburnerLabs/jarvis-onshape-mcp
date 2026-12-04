@@ -589,8 +589,9 @@ async def list_tools() -> list[Tool]:
                 "For boolean/enum params, set `value`. Returns the standard "
                 "{ok, status, feature_id, ...} contract so you can tell if the "
                 "patched feature still regenerates. Pass `name` to rename the "
-                "feature in the tree (with or without `updates`). Queries "
-                "(sketch plane, entities, scope) can't be changed here."
+                "feature in the tree (with or without `updates`). Parameter "
+                "updates return the same `changes` diff as the create tools. "
+                "Queries (sketch plane, entities, scope) can't be changed here."
             ),
             inputSchema={
                 "type": "object",
@@ -616,6 +617,11 @@ async def list_tools() -> list[Tool]:
                     "name": {
                         "type": "string",
                         "description": "New feature name shown in the feature tree. Optional; may be the only change.",
+                    },
+                    # [bbl-patch] same changes diff as the create tools
+                    "trackChanges": {
+                        "type": "boolean",
+                        "description": "Return the `changes` diff (volume delta, faces/edges, bbox). Default: true when `updates` is given, false for a rename only.",
                     },
                 },
                 "required": ["documentId", "workspaceId", "elementId", "featureId"],
@@ -1907,8 +1913,15 @@ async def list_tools() -> list[Tool]:
                             "Deterministic id of an edge whose direction the pattern "
                             "follows. Get from list_entities(kinds=['edges']) on an "
                             "existing body, or from a sketch line you drew specifically "
-                            "as a reference. Required."
+                            "as a reference. Required. The edge must not come from "
+                            "a patterned feature."
                         ),
+                    },
+                    # [bbl-patch]
+                    "oppositeDirection": {
+                        "type": "boolean",
+                        "description": "Pattern against the edge direction.",
+                        "default": False,
                     },
                 },
                 "required": [
@@ -1919,7 +1932,10 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="create_circular_pattern",
-            description="Create a circular pattern of features around an axis",
+            description=(
+                "Create a circular pattern of features around an axis edge or "
+                "cylindrical face (axisEdgeId)."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1934,14 +1950,21 @@ async def list_tools() -> list[Tool]:
                     },
                     "count": {"type": "integer", "description": "Total number of instances"},
                     "angle": {"type": "number", "description": "Total angle spread in degrees", "default": 360},
-                    "axis": {
+                    # [bbl-patch] a real axis entity; datum-plane axes never built.
+                    "axisEdgeId": {
                         "type": "string",
-                        "enum": ["X", "Y", "Z"],
-                        "description": "Pattern axis",
-                        "default": "Z",
+                        "description": (
+                            "Deterministic id of the axis: a line edge or a cylindrical "
+                            "face (list_entities), not from a patterned feature."
+                        ),
+                    },
+                    "oppositeDirection": {
+                        "type": "boolean",
+                        "description": "Rotate the other way.",
+                        "default": False,
                     },
                 },
-                "required": ["documentId", "workspaceId", "elementId", "featureIds", "count"],
+                "required": ["documentId", "workspaceId", "elementId", "featureIds", "count", "axisEdgeId"],
             },
         ),
         Tool(
@@ -3761,6 +3784,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 arguments["featureId"],
                 arguments.get("updates") or [],
                 name=arguments.get("name"),  # [bbl-patch]
+                track_changes=arguments.get("trackChanges"),  # [bbl-patch]
             )
             return [TextContent(type="text", text=_feature_apply_json(result, tool_name=name))]
         except httpx.HTTPStatusError as e:
@@ -5258,6 +5282,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 distance=arguments["distance"],
                 count=arguments.get("count", 2),
                 direction_edge_id=arguments["directionEdgeId"],
+                opposite_direction=bool(arguments.get("oppositeDirection", False)),  # [bbl-patch]
             )
             for fid in arguments["featureIds"]:
                 pattern.add_feature(fid)
@@ -5284,9 +5309,10 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             pattern = CircularPatternBuilder(
                 name=arguments.get("name", "Circular pattern"),
                 count=arguments["count"],
+                axis_edge_id=arguments.get("axisEdgeId"),  # [bbl-patch]
+                opposite_direction=bool(arguments.get("oppositeDirection", False)),
             )
             pattern.set_angle(arguments.get("angle", 360.0))
-            pattern.set_axis(arguments.get("axis", "Z"))
             for fid in arguments["featureIds"]:
                 pattern.add_feature(fid)
             result = await apply_feature_and_check(
@@ -5735,7 +5761,17 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                        if i.get("id") not in before_ids]
             positioned = []
             unplaced = []  # [bbl-patch]
+            # [bbl-patch] One occurrencetransforms POST moves every path by the same
+            # matrix, so group the new instances by matrix; identity placements need
+            # no request at all (a new instance sits at the identity already).
+            identity = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
+            groups: dict[tuple, list[str]] = {}
             for inst_id, matrix in zip(new_ids, matrices):
+                if all(abs(float(a) - b) < 1e-12 for a, b in zip(matrix, identity)):
+                    positioned.append(inst_id)
+                    continue
+                groups.setdefault(tuple(float(v) for v in matrix), []).append(inst_id)
+            for matrix, inst_ids in groups.items():
                 # [bbl-patch] A new instance sits at the identity, so a relative move
                 # equals the absolute one. Absolute moves of a just-inserted
                 # subassembly returned HTTP 500 twice (2026-12-04) while the relative
@@ -5744,16 +5780,20 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                     try:
                         await assembly_manager.transform_occurrences(
                             doc_id, ws_id, asm_eid,
-                            [{"path": [inst_id], "transform": matrix}], is_relative=True,
+                            [{"path": [i], "transform": list(matrix)} for i in inst_ids],
+                            is_relative=True,
                         )
-                        positioned.append(inst_id)
+                        positioned.extend(inst_ids)
                         break
                     except httpx.HTTPStatusError as e:
                         if e.response.status_code < 500 or attempt == 1:
-                            unplaced.append({"instance_id": inst_id,
-                                             "error": f"HTTP {e.response.status_code}"})
+                            unplaced.extend({"instance_id": i,
+                                             "error": f"HTTP {e.response.status_code}"}
+                                            for i in inst_ids)
                             break
                         await asyncio.sleep(1.0)
+            placed = set(positioned)  # [bbl-patch] report in placement order
+            positioned = [i for i in new_ids if i in placed]
             ok = len(positioned) == len(placements)
             payload = {
                 "ok": ok,
