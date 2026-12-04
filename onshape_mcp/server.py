@@ -950,6 +950,9 @@ async def list_tools() -> list[Tool]:
                         "description": "Whether to instance an assembly (vs a part studio)",
                         "default": False,
                     },
+                    # [bbl-patch] insert from another document's version
+                    "sourceDocumentId": {"type": "string", "description": "Document holding partStudioElementId when it is another document. Needs sourceVersionId."},
+                    "sourceVersionId": {"type": "string", "description": "Version of sourceDocumentId to insert from (Onshape links other documents only through a version)."},
                 },
                 "required": ["documentId", "workspaceId", "elementId", "partStudioElementId"],
             },
@@ -2154,6 +2157,9 @@ async def list_tools() -> list[Tool]:
                     "partStudioElementId": {"type": "string", "description": "Part Studio (or Assembly) element to insert from"},
                     "partId": {"type": "string", "description": "Part to insert. Omit with isAssembly for a sub-assembly."},
                     "isAssembly": {"type": "boolean", "default": False},
+                    # [bbl-patch] insert from another document's version
+                    "sourceDocumentId": {"type": "string", "description": "Document holding partStudioElementId when it is another document. Needs sourceVersionId."},
+                    "sourceVersionId": {"type": "string", "description": "Version of sourceDocumentId to insert from (Onshape links other documents only through a version)."},
                     "placements": {"type": "array", "items": {"type": "object"}},
                     "count": {"type": "integer"},
                     "start": {"type": "array", "items": {"type": ["number", "string"]}},
@@ -4415,6 +4421,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 part_studio_element_id=arguments["partStudioElementId"],
                 part_id=arguments.get("partId"),
                 is_assembly=arguments.get("isAssembly", False),
+                source_document_id=arguments.get("sourceDocumentId"),  # [bbl-patch]
+                source_version_id=arguments.get("sourceVersionId"),
             )
             after = await assembly_manager.get_assembly_definition(doc_id, ws_id, asm_eid)
             after_instances = after.get("rootAssembly", {}).get("instances", [])
@@ -5674,6 +5682,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                     part_studio_element_id=arguments["partStudioElementId"],
                     part_id=arguments.get("partId"),
                     is_assembly=arguments.get("isAssembly", False),
+                    source_document_id=arguments.get("sourceDocumentId"),  # [bbl-patch]
+                    source_version_id=arguments.get("sourceVersionId"),
                 )
             after = await assembly_manager.get_assembly_definition(doc_id, ws_id, asm_eid)
             # Onshape appends new instances in insertion order.

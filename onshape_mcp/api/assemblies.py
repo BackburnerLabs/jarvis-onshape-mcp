@@ -62,6 +62,8 @@ class AssemblyManager:
         part_studio_element_id: str,
         part_id: str | None = None,
         is_assembly: bool = False,
+        source_document_id: str | None = None,  # [bbl-patch] insert from another document
+        source_version_id: str | None = None,  # [bbl-patch] that document's version
     ) -> Dict[str, Any]:
         """Add an instance to an assembly.
 
@@ -72,6 +74,9 @@ class AssemblyManager:
             part_studio_element_id: Element ID of the Part Studio or Assembly to insert
             part_id: Part ID to insert (None for whole Part Studio)
             is_assembly: Whether the instance is an assembly
+            source_document_id: Document holding the source element (default: this document)
+            source_version_id: Version of the source document; required when
+                source_document_id differs from document_id
 
         Returns:
             API response
@@ -80,20 +85,29 @@ class AssemblyManager:
             f"/api/v9/assemblies/d/{document_id}/w/{workspace_id}/e/{element_id}"
             f"/instances"
         )
+        # [bbl-patch] cross-document insert: Onshape only links other documents by version.
+        src_doc = source_document_id or document_id
+        if src_doc != document_id and not source_version_id:
+            raise ValueError(
+                "sourceVersionId is required to insert from another document "
+                "(Onshape links other documents only through a version)"
+            )
         if is_assembly:
             data: Dict[str, Any] = {
-                "documentId": document_id,
+                "documentId": src_doc,
                 "elementId": part_studio_element_id,
                 "isAssembly": True,
             }
         else:
             data = {
-                "documentId": document_id,
+                "documentId": src_doc,
                 "elementId": part_studio_element_id,
                 "partId": part_id,
                 "isAssembly": False,
                 "isWholePartStudio": part_id is None,
             }
+        if source_version_id:  # [bbl-patch]
+            data["versionId"] = source_version_id
         return await self.client.post(path, data=data)
 
     async def delete_instance(

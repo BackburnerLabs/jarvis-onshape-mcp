@@ -123,6 +123,48 @@ class TestAssemblyManager:
         assert body["isWholePartStudio"] is True
 
     @pytest.mark.asyncio
+    async def test_add_instance_from_other_document_version(
+        self, assembly_manager, onshape_client, sample_document_ids
+    ):
+        """[bbl-patch] Cross-document insert sends the source document and its version."""
+        onshape_client.post = AsyncMock(return_value={})
+
+        await assembly_manager.add_instance(
+            sample_document_ids["document_id"],
+            sample_document_ids["workspace_id"],
+            sample_document_ids["element_id"],
+            "src_ps_elem",
+            part_id="JHD",
+            source_document_id="other_doc",
+            source_version_id="src_version",
+        )
+
+        call_args = onshape_client.post.call_args
+        path = call_args[0][0]
+        body = call_args[1]["data"]
+        assert sample_document_ids["document_id"] in path
+        assert body["documentId"] == "other_doc"
+        assert body["versionId"] == "src_version"
+        assert body["elementId"] == "src_ps_elem"
+
+    @pytest.mark.asyncio
+    async def test_add_instance_other_document_needs_version(
+        self, assembly_manager, onshape_client, sample_document_ids
+    ):
+        """[bbl-patch] Another document without a version is rejected before any request."""
+        onshape_client.post = AsyncMock(return_value={})
+
+        with pytest.raises(ValueError, match="sourceVersionId"):
+            await assembly_manager.add_instance(
+                sample_document_ids["document_id"],
+                sample_document_ids["workspace_id"],
+                sample_document_ids["element_id"],
+                "src_ps_elem",
+                source_document_id="other_doc",
+            )
+        onshape_client.post.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_add_instance_assembly(
         self, assembly_manager, onshape_client, sample_document_ids
     ):
