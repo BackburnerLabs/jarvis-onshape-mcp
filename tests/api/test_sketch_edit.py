@@ -300,6 +300,24 @@ def test_merge_cascades_constraints_of_dotted_rectangle_ids():
     assert {c.constraint_id for c in cascaded} == {"rect.1.perpendicular", "rect.1.corner0"}
 
 
+def test_merge_cascades_constraints_without_ids():
+    # [bbl-patch] UI-made constraints often carry an empty entityId; they
+    # must still cascade out when an entity they reference is removed.
+    a = {"btType": "BTMSketchCurveSegment-155", "entityId": "a"}
+    b = {"btType": "BTMSketchCurveSegment-155", "entityId": "b"}
+    c = {"btType": "BTMSketchCurveSegment-155", "entityId": "c"}
+    gone1 = _wire_constraint("", "a.start", "b.start")
+    gone2 = _wire_constraint("", "a.end", "b.end")
+    kept = _wire_constraint("", "c.start", "c.end")
+    ents, cons, _, cascaded = _merge([a, b, c], [gone1, gone2, kept], [], [], ["a", "b"])
+    assert [wire_entity_id(e) for e in ents] == ["c"]
+    assert cons == [kept]
+    assert [x.constraint_id for x in cascaded] == [
+        "<unnamed constraint #0>",
+        "<unnamed constraint #1>",
+    ]
+
+
 def test_apply_updates_replaces_in_place_and_keeps_point_ids():
     old_top = {
         "btType": "BTMSketchCurveSegment-155",

@@ -255,29 +255,34 @@ def _merge(
     # Cascade: any existing constraint that references one of the removed
     # entity ids also gets dropped. Sub-point refs ("line1.start") count
     # as referencing "line1".
+    # [bbl-patch] Track dropped constraints by list position, not by id:
+    # constraints made in the Onshape UI (or by older builds) often carry an
+    # empty `entityId`, and keying on the id skipped them, leaving orphaned
+    # constraints that put the sketch in SKETCH_MISSING_LOCAL_REFERENCE.
     cascaded: List[CascadedRemoval] = []
-    cascaded_constraint_ids: Set[str] = set()
-    for c in existing_constraints:
+    drop_constraint_idx: Set[int] = set()
+    for idx, c in enumerate(existing_constraints):
         cid = wire_entity_id(c)
-        if not cid or cid in removed_constraint_ids_direct:
+        if cid and cid in removed_constraint_ids_direct:
+            drop_constraint_idx.add(idx)
             continue
         for ref in wire_constraint_refs(c):
             # [bbl-patch] match dotted ids (rect.1.bottom) correctly
             base = _referenced_id(ref, removed_entity_ids)
             if base:
-                cascaded.append(CascadedRemoval(constraint_id=cid, referenced=base))
-                cascaded_constraint_ids.add(cid)
+                label = cid or f"<unnamed constraint #{idx}>"  # [bbl-patch]
+                cascaded.append(CascadedRemoval(constraint_id=label, referenced=base))
+                drop_constraint_idx.add(idx)
                 break
 
     # Splice.
     drop_entity = removed_entity_ids
-    drop_constraint = removed_constraint_ids_direct | cascaded_constraint_ids
 
     merged_entities: List[Dict[str, Any]] = [
         e for e in existing_entities if wire_entity_id(e) not in drop_entity
     ] + list(add_entities)
     merged_constraints: List[Dict[str, Any]] = [
-        c for c in existing_constraints if wire_entity_id(c) not in drop_constraint
+        c for i, c in enumerate(existing_constraints) if i not in drop_constraint_idx
     ] + list(add_constraints)
 
     # Surface unmatched removeIds as a warning the caller can act on.
