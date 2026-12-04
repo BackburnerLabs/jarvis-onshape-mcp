@@ -25,6 +25,22 @@ from .client import OnshapeClient
 FeatureStatus = Literal["OK", "INFO", "WARNING", "ERROR", "UNKNOWN"]
 
 
+# [bbl-patch] Last (bodydetails, massproperties) snapshot per Part Studio, taken
+# right after a feature built, tagged with the client's write_seq at that time.
+# The next track_changes apply reuses it as its "before" state when no other
+# write has gone through this server since, saving two requests per feature.
+# Edits made outside this server (the Onshape UI) aren't detected.
+_SNAPSHOT_CACHE: Dict[tuple, tuple] = {}
+
+
+def _cached_before(client: Any, key: tuple) -> Optional[tuple]:
+    seq = getattr(client, "write_seq", None)
+    cached = _SNAPSHOT_CACHE.get(key)
+    if isinstance(seq, int) and cached and cached[0] == seq:
+        return cached[1], cached[2]
+    return None
+
+
 class FeatureApplyResult(BaseModel):
     """Structured result of applying (create/update) a feature.
 
@@ -98,7 +114,11 @@ async def apply_feature_and_check(
     # we just skip the diff and log.
     bodies_before = None
     mass_before: Optional[Dict[str, Any]] = None
-    if track_changes:
+    cache_key = (document_id, workspace_id, element_id)  # [bbl-patch]
+    cached = _cached_before(client, cache_key) if track_changes else None
+    if cached is not None:
+        bodies_before, mass_before = cached
+    elif track_changes:
         try:
             bd = await client.get(
                 f"/api/v9/partstudios/d/{document_id}/w/{workspace_id}/e/{element_id}/bodydetails"
@@ -166,6 +186,9 @@ async def apply_feature_and_check(
             mass_after = await client.get(
                 f"/api/v9/partstudios/d/{document_id}/w/{workspace_id}/e/{element_id}/massproperties"
             )
+            seq = getattr(client, "write_seq", None)  # [bbl-patch]
+            if isinstance(seq, int):
+                _SNAPSHOT_CACHE[cache_key] = (seq, bodies_after, mass_after)
             from .geometry_diff import compute_diff
             changes = compute_diff(
                 bodies_before, bodies_after,
@@ -174,6 +197,9 @@ async def apply_feature_and_check(
         except Exception as e:  # noqa: BLE001
             logger.warning(f"track_changes: diff failed ({e}); skipping")
             changes = None
+
+    if changes is None:  # [bbl-patch] no fresh after-snapshot: drop the cache
+        _SNAPSHOT_CACHE.pop(cache_key, None)
 
     return FeatureApplyResult(
         ok=ok,

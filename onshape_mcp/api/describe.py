@@ -25,7 +25,13 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 from .client import OnshapeClient
-from .entities import EntityManager, _classify_edge, _classify_face, _classify_vertex
+from .entities import (
+    EntityManager,
+    _classify_edge,
+    _classify_face,
+    _classify_vertex,
+    _parse_fs_frame_map,
+)
 from .featurescript import FeatureScriptManager
 from .measurements import MeasurementManager
 from .partstudio import PartStudioManager
@@ -259,6 +265,63 @@ function(context is Context, queries) {
 """.strip()
 
 
+# [bbl-patch] One FeatureScript request instead of three (bbox, face areas,
+# face frames). Each section is guarded so one failure leaves the others intact.
+_DESCRIBE_PROBE_FS = """
+function(context is Context, queries) {
+    var out = {};
+    try {
+        out["bbox"] = evBox3d(context, {"topology": qAllModifiableSolidBodies()});
+    } catch (e) {
+        // Empty Part Studio: no bbox.
+    }
+    var areas = {};
+    var frames = {};
+    var faces = evaluateQuery(context, qOwnedByBody(qAllNonMeshSolidBodies(), EntityType.FACE));
+    for (var face in faces) {
+        var faceId = transientQueriesToStrings(face);
+        try {
+            areas[faceId] = evArea(context, {"entities": face});
+        } catch (e) {
+        }
+        try {
+            var plane = evFaceTangentPlane(context, {"face": face, "parameter": vector(0.5, 0.5)});
+            var yAxis = cross(plane.normal, plane.x);
+            frames[faceId] = [
+                plane.normal[0], plane.normal[1], plane.normal[2],
+                plane.x[0], plane.x[1], plane.x[2],
+                yAxis[0], yAxis[1], yAxis[2]
+            ];
+        } catch (e) {
+        }
+    }
+    out["areas"] = areas;
+    out["frames"] = frames;
+    return out;
+}
+""".strip()
+
+
+def _split_probe_response(fs_response: Any) -> Dict[str, Dict[str, Any]]:
+    """[bbl-patch] Split the combined probe's top-level FS map into per-section
+    pseudo-responses (`{"result": <section value>}`) so the existing single-probe
+    parsers can be reused unchanged."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(fs_response, dict):
+        return out
+    result = fs_response.get("result") or {}
+    entries = result.get("value") if isinstance(result, dict) else None
+    if not isinstance(entries, list):
+        return out
+    for ent in entries:
+        if not isinstance(ent, dict):
+            continue
+        key = (ent.get("key") or {}).get("value")
+        if isinstance(key, str):
+            out[key] = {"result": ent.get("value")}
+    return out
+
+
 def _parse_fs_area_map(fs_response: Dict[str, Any]) -> Dict[str, float]:
     """Pull face_id -> area-in-m^2 from an FSValueMap response."""
     out: Dict[str, float] = {}
@@ -343,16 +406,12 @@ class DescribeManager:
         bbox, massproperties, multi-view render), then assembles both
         representations. ~1-2s total even for complex parts.
         """
-        views = list(views) if views else ["iso", "top", "front", "right"]
+        # [bbl-patch] Default to a single iso render (each view is one REST
+        # request). `views=[]` skips rendering entirely for a text-only check.
+        views = ["iso"] if views is None else list(views)
 
         features_task = asyncio.create_task(
             self.partstudio.get_features(document_id, workspace_id, element_id)
-        )
-        entities_task = asyncio.create_task(
-            self.entities.list_entities(document_id, workspace_id, element_id)
-        )
-        bbox_task = asyncio.create_task(
-            self.featurescript.get_bounding_box(document_id, workspace_id, element_id)
         )
         mass_task = asyncio.create_task(
             self._mass_props_safe(document_id, workspace_id, element_id)
@@ -362,17 +421,23 @@ class DescribeManager:
                 document_id, workspace_id, element_id,
                 views=views, width=render_width, height=render_height,
             )
+            if views
+            else _no_views()
         )
-        # Face-area probe rides alongside the other independent reads; FS eval
-        # is cheap (~50ms) and gives us min/max face area for the physical
-        # summary. Best-effort: failure produces an empty map and the section
-        # reports "(FS probe unavailable)".
-        face_areas_task = asyncio.create_task(
-            self._fetch_face_areas(document_id, workspace_id, element_id)
+        # [bbl-patch] bbox + face areas + face frames in one FeatureScript call;
+        # the frames feed list_entities so it skips its own probe.
+        probe = await self._probe_safe(document_id, workspace_id, element_id)
+        bbox_raw = probe.get("bbox") or {}
+        face_areas = _parse_fs_area_map(probe["areas"]) if "areas" in probe else {}
+        face_frames = _parse_fs_frame_map(probe["frames"]) if "frames" in probe else None
+        entities_task = asyncio.create_task(
+            self.entities.list_entities(
+                document_id, workspace_id, element_id, face_frames=face_frames
+            )
         )
 
-        features_raw, entities_out, bbox_raw, mass_raw, rendered, face_areas = await asyncio.gather(
-            features_task, entities_task, bbox_task, mass_task, render_task, face_areas_task,
+        features_raw, entities_out, mass_raw, rendered = await asyncio.gather(
+            features_task, entities_task, mass_task, render_task,
             return_exceptions=True,
         )
 
@@ -384,10 +449,8 @@ class DescribeManager:
 
         features_raw = _safe(features_raw, "features") or {}
         entities_out = _safe(entities_out, "entities") or {"bodies": []}
-        bbox_raw = _safe(bbox_raw, "bbox") or {}
         mass_raw = _safe(mass_raw, "mass_properties") or {}
         rendered = _safe(rendered, "render") or []
-        face_areas = _safe(face_areas, "face_areas") or {}
 
         bbox = _parse_bbox_response(bbox_raw)
 
@@ -421,6 +484,16 @@ class DescribeManager:
             logger.warning(f"mass_properties failed (likely empty PS): {e}")
             return {}
 
+    async def _probe_safe(self, did: str, wid: str, eid: str) -> Dict[str, Dict[str, Any]]:
+        """[bbl-patch] Run the combined describe probe; {} on failure (callers
+        then fall back: list_entities fetches its own frames, bbox is unknown)."""
+        try:
+            resp = await self.featurescript.evaluate(did, wid, eid, _DESCRIBE_PROBE_FS)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"describe: combined FS probe failed: {e}")
+            return {}
+        return _split_probe_response(resp)
+
     async def _fetch_face_areas(self, did: str, wid: str, eid: str) -> Dict[str, float]:
         """Run `evArea` over every solid-body face and return face_id -> m^2.
 
@@ -433,6 +506,10 @@ class DescribeManager:
             logger.debug(f"face-area FS probe failed: {e}")
             return {}
         return _parse_fs_area_map(resp)
+
+
+async def _no_views() -> List[RenderedView]:
+    return []
 
 
 def _parse_bbox_response(

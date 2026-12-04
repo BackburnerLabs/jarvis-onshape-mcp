@@ -402,8 +402,12 @@ class EntityManager:
         at_z_tol_mm: float = 0.5,
         radius_range_mm: Optional[List[float]] = None,
         length_range_mm: Optional[List[float]] = None,
+        face_frames: Optional[Dict[str, Dict[str, List[float]]]] = None,
     ) -> Dict[str, Any]:
         """Return structured, enriched entity lists for all bodies in the PS.
+
+        [bbl-patch] Pass `face_frames` (already fetched, e.g. by describe's
+        combined probe) to skip the separate FeatureScript request.
 
         Filters subset the entity lists BEFORE serialization so response
         payloads stay manageable. Field-dogfood (Raspberry Pi case, 2-part)
@@ -464,11 +468,12 @@ class EntityManager:
         raw = await self.client.get(path)
         bodies_raw = raw.get("bodies") or []
 
-        face_frames: Dict[str, Dict[str, List[float]]] = (
-            await self._fetch_face_frames(document_id, workspace_id, element_id)
-            if "faces" in wanted
-            else {}
-        )
+        if face_frames is None:  # [bbl-patch] reuse caller-supplied frames
+            face_frames = (
+                await self._fetch_face_frames(document_id, workspace_id, element_id)
+                if "faces" in wanted
+                else {}
+            )
 
         original_counts: Dict[str, Dict[str, int]] = {}
         filtered_counts: Dict[str, Dict[str, int]] = {}

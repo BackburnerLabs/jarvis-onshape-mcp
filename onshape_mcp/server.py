@@ -18,7 +18,8 @@ from loguru import logger
 _package_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(_package_dir, ".env"))
 
-from .api.client import OnshapeClient, OnshapeCredentials
+from .api.client import OnshapeClient, OnshapeCredentials, current_tool  # [bbl-patch] current_tool
+from datetime import datetime  # [bbl-patch]
 from .api.partstudio import PartStudioManager
 from .api.variables import VariableManager
 from .api.documents import DocumentManager
@@ -86,9 +87,10 @@ logger.add(
 # turns aren't spent guessing tool names.
 _INSTRUCTIONS = """\
 Jarvis Onshape MCP — drive real CAD. Tools are lazy-loaded (fetch schemas via
-ToolSearch before calling). Use `describe_part_studio` as your verification
-loop after every mutation — it returns topology + multi-view renders in one
-call.
+ToolSearch before calling). Every Onshape request counts against the API
+quota: after a feature, check its own status + `changes` diff first, and call
+`describe_part_studio` (topology + one iso render) at milestones or when the
+result surprises you. `get_api_usage` shows requests spent.
 
 ## Tool index
 
@@ -124,7 +126,8 @@ list_entities, or from create_offset_plane).
 - update_feature — patch params on an existing feature (iteration)
 
 ### Introspection (USE OFTEN)
-- describe_part_studio — topology + multi-view renders in one call. First stop after every mutation.
+- describe_part_studio — topology + iso render in one call (views:[] = text only). Use at milestones; a feature's own `changes` diff covers routine steps.
+- get_api_usage — Onshape requests spent this session, by tool and endpoint (costs none)
 - list_entities — faces/edges/vertices with filters: outward_axis, at_z_mm, geometryType, radius_range_mm, length_range_mm
 - get_features / get_body_details — feature tree with statuses, per-part face/edge IDs
 - get_mass_properties / get_bounding_box / measure
@@ -494,6 +497,26 @@ async def list_tools() -> list[Tool]:
                     },
                 },
                 "required": ["documentId", "workspaceId", "elementId", "name", "expression"],
+            },
+        ),
+        # [bbl-patch] Onshape REST request accounting.
+        Tool(
+            name="get_api_usage",
+            description=(
+                "Count of Onshape REST API requests this MCP server has made since it "
+                "started (or since the last reset), broken down by tool and by endpoint. "
+                "Makes no Onshape request itself. Use it to see what a session cost "
+                "against the Onshape API quota."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "reset": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Zero the counters after reporting.",
+                    },
+                },
             },
         ),
         Tool(
@@ -2482,7 +2505,8 @@ async def list_tools() -> list[Tool]:
                 "structured text representation (feature tree with statuses, body topology "
                 "with every face and edge classified by type + deterministic ID + "
                 "coordinates, bounding box, mass properties) AND the multi-view rendered "
-                "images (iso/top/front/right by default). Use this INSTEAD OF chaining "
+                "images (iso only by default; pass views for more, or views=[] for text "
+                "only). Use this INSTEAD OF chaining "
                 "get_features + list_entities + render_part_studio_views + get_mass_properties "
                 "after every mutation. The text is what you reason over (reliable for you). "
                 "The images catch visual regressions the text misses. Image_ids returned "
@@ -2497,8 +2521,11 @@ async def list_tools() -> list[Tool]:
                     "views": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "default": ["iso", "top", "front", "right"],
-                        "description": "Named views to render (iso/top/front/back/left/right/bottom).",
+                        "default": ["iso"],
+                        "description": (
+                            "Named views to render (iso/top/front/back/left/right/bottom). "
+                            "Each view costs one Onshape API request; [] renders nothing."
+                        ),  # [bbl-patch] default was 4 views
                     },
                     "renderWidth": {"type": "integer", "default": 1200},
                     "renderHeight": {"type": "integer", "default": 800},
@@ -3155,6 +3182,16 @@ async def _create_mate(
 @app.call_tool()
 async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageContent]:
     """Handle tool calls."""
+    current_tool.set(name)  # [bbl-patch] attribute Onshape requests to this tool
+
+    if name == "get_api_usage":  # [bbl-patch]
+        usage = client.usage_summary(reset=bool((arguments or {}).get("reset", False)))
+        started = datetime.fromtimestamp(usage["since_epoch"]).isoformat(timespec="seconds")
+        lines = [f"Onshape API requests since {started}: {usage['total']}", "", "By tool:"]
+        lines += [f"  {n:6d}  {k}" for k, n in usage["by_tool"].items()] or ["  (none)"]
+        lines += ["", "By endpoint:"]
+        lines += [f"  {n:6d}  {k}" for k, n in usage["by_endpoint"].items()] or ["  (none)"]
+        return [TextContent(type="text", text="\n".join(lines))]
 
     if name == "create_sketch_rectangle":
         try:
@@ -5869,7 +5906,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 document_id=arguments["documentId"],
                 workspace_id=arguments["workspaceId"],
                 element_id=arguments["elementId"],
-                views=arguments.get("views") or None,
+                views=arguments.get("views"),  # [bbl-patch] [] = no renders
                 render_width=int(arguments.get("renderWidth", 1200)),
                 render_height=int(arguments.get("renderHeight", 800)),
             )

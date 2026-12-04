@@ -44,16 +44,32 @@ This applies on the assembly side too: `transform_instance` translations, `set_i
 
 When sketching on a picked face (`faceId` from `list_entities`), the sketch-local axes are defined by that face's own coordinate system. Geometry you sketch is interpreted in the face's plane, not world space.
 
-## The render-first protocol
+## The verification protocol (API-budget aware)
 
-After every feature that creates or modifies visible geometry:
+Every Onshape REST request counts against the account's API quota, so verify
+with what you already have before asking for more.
 
-1. Call `describe_part_studio` (not individual `render_` calls — describe gives structured text + images in one shot).
-2. **Verify against expectations in the text** first: is the new feature present in `FEATURE TREE` with status `OK`/`INFO`? Are the expected new faces/edges in `BODIES`? Does `MASS PROPERTIES: volume` line up with what you predicted?
-3. If text checks out, glance at the iso view for anything visually off (asymmetric when should be symmetric, missing material, flipped direction).
-4. If suspicious, `crop_image` on the specific area. Normalized `[x1,y1,x2,y2]` in `[0,1]`.
+After every feature:
 
-Text checks catch arithmetic and counting errors (my weak spot). Image checks catch orientation and topology errors. Neither alone is sufficient.
+1. **Read the feature tool's own result first.** It carries the real status
+   (`OK`/`INFO`/`WARNING`/`ERROR`) and, by default, a `changes` block: volume
+   delta, faces/edges added/removed, bbox before/after. If those match what you
+   predicted, move on. No extra call is needed, and do not follow up with
+   `get_features`.
+2. Call `describe_part_studio` only at milestones (a sub-shape is done, before
+   picking faces/edges for the next feature, before reporting to the user) or
+   when the result surprised you. It renders a single iso view by default;
+   pass `views: []` for text only, or more views only when orientation is in
+   doubt. Each view is one more API request.
+3. In describe, **verify the text** first: feature present in `FEATURE TREE`
+   with `OK`/`INFO`, expected faces/edges in `BODIES`, `MASS PROPERTIES` volume as
+   predicted. Then glance at the image for anything visually off.
+4. If suspicious, `crop_image` on the specific area (normalized `[x1,y1,x2,y2]`
+   in `[0,1]`). Cropping a cached render costs no API request.
+
+Text checks catch arithmetic and counting errors (my weak spot). Image checks
+catch orientation and topology errors. Use both at milestones, not after every
+step. `get_api_usage` shows how many requests the session has spent.
 
 ## Sketches: coordinate-first vs constraint-first
 

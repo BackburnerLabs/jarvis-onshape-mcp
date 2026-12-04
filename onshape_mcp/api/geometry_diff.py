@@ -15,7 +15,8 @@ short-edge with magic thresholds) + `_approx_face_area` using a phantom
 belong in user space per the cookbook pattern; face-area approximation
 from bbox-extent was systematically wrong.
 
-Two round-trips per call (before + after bodydetails + massproperties).
+Two round-trips per call (before + after bodydetails + massproperties); the
+"before" pair is reused from the previous feature when still current [bbl-patch].
 Opt-in via `apply_feature_and_check(..., track_changes=True)`.
 """
 

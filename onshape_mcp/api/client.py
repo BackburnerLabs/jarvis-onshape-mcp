@@ -1,10 +1,20 @@
 """Onshape API client for REST API communication."""
 
 import base64
+import contextvars
+import re
+import time
+from collections import Counter
 import httpx
 from typing import Any, Dict, Optional
 from pydantic import BaseModel
 from loguru import logger
+
+# [bbl-patch] Name of the MCP tool currently being served, so request counts
+# can be attributed per tool. Set by the server's call_tool dispatcher.
+current_tool: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "onshape_current_tool", default="(none)"
+)
 
 
 class OnshapeCredentials(BaseModel):
@@ -33,6 +43,43 @@ class OnshapeClient:
         self.base_url = credentials.base_url
         self._client: Optional[httpx.AsyncClient] = None
         self._own_client = False
+        # [bbl-patch] Per-process tally of Onshape REST requests, keyed by
+        # "METHOD /normalized/path", so a session can see where its API quota went.
+        self._call_counts: Counter = Counter()
+        self._tool_counts: Counter = Counter()
+        self._counting_since = time.time()
+        # [bbl-patch] Bumped on every request that may change a model (any POST
+        # except a read-only FeatureScript eval, and any DELETE). Lets callers
+        # tell whether a cached read is still current.
+        self.write_seq = 0
+
+    # [bbl-patch] Request accounting ------------------------------------------
+    _ID_SEGMENT = re.compile(r"/[0-9a-f]{24}(?=/|$)")
+    _FEATURE_ID = re.compile(r"/featureid/[^/]+")
+
+    @classmethod
+    def _normalize_path(cls, path: str) -> str:
+        """Collapse document/workspace/element ids so calls group by endpoint."""
+        path = cls._ID_SEGMENT.sub("/{id}", path)
+        return cls._FEATURE_ID.sub("/featureid/{fid}", path)
+
+    def _record_call(self, method: str, path: str) -> None:
+        self._call_counts[f"{method} {self._normalize_path(path)}"] += 1
+        self._tool_counts[current_tool.get()] += 1
+
+    def usage_summary(self, reset: bool = False) -> Dict[str, Any]:
+        """Return {total, since_epoch, by_endpoint} for requests made so far."""
+        summary = {
+            "total": sum(self._call_counts.values()),
+            "since_epoch": self._counting_since,
+            "by_tool": dict(self._tool_counts.most_common()),
+            "by_endpoint": dict(self._call_counts.most_common()),
+        }
+        if reset:
+            self._call_counts.clear()
+            self._tool_counts.clear()
+            self._counting_since = time.time()
+        return summary
 
     async def __aenter__(self):
         """Async context manager entry."""
@@ -111,6 +158,7 @@ class OnshapeClient:
         }
 
         self._ensure_client()
+        self._record_call("GET", path)  # [bbl-patch]
         logger.debug(f"GET {url} with params: {self._sanitize_for_logging(params)}")
         response = await self._client.get(url, params=params, headers=headers)
         response.raise_for_status()
@@ -144,6 +192,7 @@ class OnshapeClient:
         }
 
         self._ensure_client()
+        self._record_call("GET", path)  # [bbl-patch]
         logger.debug(f"GET (raw) {url} with params: {self._sanitize_for_logging(params)}")
         response = await self._client.get(
             url, params=params, headers=headers, follow_redirects=follow_redirects
@@ -185,6 +234,9 @@ class OnshapeClient:
                 return [_strip_lrt(v) for v in obj]
             return obj
         data = _strip_lrt(data)
+        self._record_call("POST", path)  # [bbl-patch]
+        if not path.rstrip("/").endswith("/featurescript"):  # [bbl-patch]
+            self.write_seq += 1
         logger.debug(f"POST {url} with params: {self._sanitize_for_logging(params)}")
         logger.debug(f"POST {url} data: {self._sanitize_for_logging(data, max_length=1000)}")
         response = await self._client.post(url, json=data, params=params, headers=headers)
@@ -232,6 +284,8 @@ class OnshapeClient:
         }
 
         self._ensure_client()
+        self._record_call("DELETE", path)  # [bbl-patch]
+        self.write_seq += 1  # [bbl-patch]
         response = await self._client.delete(url, params=params, headers=headers)
         response.raise_for_status()
         if not response.content:
