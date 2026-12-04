@@ -130,6 +130,9 @@ class DrawingSectionManager:
         *,
         drawing_name: str,
         part_studio_element_id: str,
+        # [bbl-patch] The same endpoint accepts an assembly or a selected part.
+        part_id: Optional[str] = None,
+        views: Optional[str] = None,
     ) -> str:
         """POST /drawings/d/{did}/w/{wid}/create — make a new Drawing element.
 
@@ -140,6 +143,10 @@ class DrawingSectionManager:
             "drawingName": drawing_name,
             "elementId": part_studio_element_id,
         }
+        if part_id is not None:
+            body["partId"] = part_id
+        if views is not None:
+            body["views"] = views
         resp = await self.client.post(path, data=body)
         drawing_eid = resp.get("id")
         if not drawing_eid:
@@ -147,6 +154,12 @@ class DrawingSectionManager:
                 f"drawing create returned no element id: {resp!r}"
             )
         return drawing_eid
+
+    # [bbl-patch] Inspect the views of an existing drawing without recreating it.
+    async def get_drawing_views(self, document_id: str, workspace_id: str, element_id: str):
+        return await self.client.get(
+            f"/api/v9/drawings/d/{document_id}/w/{workspace_id}/e/{element_id}/views"
+        )
 
     async def delete_drawing(
         self,

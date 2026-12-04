@@ -28,6 +28,7 @@ from .api.sketch_render import render_sketch_png as _render_sketch_png
 from .builders.extrude import ExtrudeBuilder, ExtrudeEndType, ExtrudeType
 from .builders.thicken import ThickenBuilder, ThickenType
 from .api.assemblies import AssemblyManager
+from .api.drawing_section import DrawingSectionManager  # [bbl-patch]
 from .api.featurescript import FeatureScriptManager
 from .api.export import ExportManager
 from .api.feature_apply import (
@@ -780,6 +781,36 @@ async def list_tools() -> list[Tool]:
                     "name": {"type": "string", "description": "Name for the new Part Studio"},
                 },
                 "required": ["documentId", "workspaceId", "name"],
+            },
+        ),
+        # [bbl-patch] Native drawing creation and independent view readback.
+        Tool(
+            name="create_drawing",
+            description="Create a native drawing from a Part Studio, part, or assembly in this workspace.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Source Part Studio or assembly"},
+                    "partId": {"type": "string", "description": "Draw only this Part Studio part"},
+                    "name": {"type": "string"},
+                    "views": {"type": "string", "enum": ["one", "four", "suggested"], "default": "four"},
+                },
+                "required": ["documentId", "workspaceId", "elementId", "name"],
+            },
+        ),
+        Tool(
+            name="get_drawing_views",
+            description="List the sheets and views of a native drawing.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Drawing element ID"},
+                },
+                "required": ["documentId", "workspaceId", "elementId"],
             },
         ),
         # === Assembly Tools ===
@@ -4058,6 +4089,29 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 "error_message": str(e),
                 "tool": name,
             }, indent=2))]
+
+    # [bbl-patch] Reuse the drawing lifecycle manager for persistent drawings.
+    elif name in ("create_drawing", "get_drawing_views"):
+        manager = DrawingSectionManager(client)
+        try:
+            if name == "create_drawing":
+                drawing_id = await manager.create_drawing(
+                    arguments["documentId"], arguments["workspaceId"],
+                    drawing_name=arguments["name"],
+                    part_studio_element_id=arguments["elementId"],
+                    part_id=arguments.get("partId"),
+                    views=arguments.get("views", "four"),
+                )
+                result = {"ok": True, "element_id": drawing_id}
+            else:
+                result = await manager.get_drawing_views(
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"]
+                )
+            return [TextContent(type="text", text=json.dumps(result))]
+        except httpx.HTTPStatusError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
+        except Exception as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
 
     elif name == "create_assembly":
         try:
