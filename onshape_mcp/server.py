@@ -156,7 +156,7 @@ list_entities, or from create_offset_plane).
 - check_assembly_interference
 
 ### Part properties
-- set_part_properties — metadata for parts or assemblies. On creation or rename, copy Name into Title 1 when available.
+- set_part_properties — metadata for parts or assemblies (name, part number, description, Title 1, …). Follow the project's own instructions for property naming conventions.
 - While working on a drawing, after changing its source model or properties, call get_drawing_views with refresh=true on that drawing before continuing.
 - export_assembly / export_part_studio (STL / STEP / GLTF / …)
 
@@ -855,7 +855,7 @@ async def list_tools() -> list[Tool]:
         # [bbl-patch] Native drawing creation and independent view readback.
         Tool(
             name="create_drawing",
-            description="Create a native drawing. Ask which template to use unless the user already selected one for this project.",
+            description="Create a native drawing. Pick the template from the project's own instructions; if they name none, ask the user.",
             inputSchema={
                 "type": "object",
                 "properties": {
