@@ -55,6 +55,7 @@ class EditSketchResult(BaseModel):
     removed_entity_ids: List[str] = Field(default_factory=list)
     removed_constraint_ids: List[str] = Field(default_factory=list)
     cascaded_removals: List[CascadedRemoval] = Field(default_factory=list)
+    updated_entity_ids: List[str] = Field(default_factory=list)  # [bbl-patch]
 
 
 # ---- shape helpers ---------------------------------------------------------
@@ -124,6 +125,56 @@ def _strip_subpoint(ref: str) -> str:
     """`"line1.start"` -> `"line1"`. Sub-point references count as
     referencing the parent entity for cascade purposes."""
     return ref.split(".", 1)[0] if "." in ref else ref
+
+
+def _referenced_id(ref: str, ids: Set[str]) -> Optional[str]:
+    """The id in `ids` that `ref` names, directly or as a sub-point.
+
+    Entity ids may contain dots themselves (create_sketch rectangles are
+    `rect.1.bottom`), so `rect.1.bottom.start` must match `rect.1.bottom`,
+    not `rect`. [bbl-patch]
+    """
+    if ref in ids:
+        return ref
+    for i in ids:
+        if ref.startswith(i + "."):
+            return i
+    return None
+
+
+def _apply_updates(
+    existing_entities: List[Dict[str, Any]],
+    update_entities: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Replace entities in place, keeping their ids. [bbl-patch]
+
+    Each update is an already-serialized wire entity whose `entityId` names
+    an existing entity. It takes that entity's slot in the list and keeps
+    its sub-point ids, so constraints and anything downstream that tracks
+    the sketch (extruded part identity, face ids used by assemblies) still
+    resolve. This is how to move or resize geometry; remove + re-add under
+    a new id gives the extruded part a new identity.
+    """
+    index = {wire_entity_id(e): i for i, e in enumerate(existing_entities)}
+    merged = list(existing_entities)
+    updated: List[str] = []
+    for n, new in enumerate(update_entities):
+        eid = wire_entity_id(new)
+        if eid not in index:
+            raise ValueError(
+                f"updateEntities[{n}].id={eid!r} is not on the sketch. "
+                f"Existing ids: {sorted(k for k in index if k)}"
+            )
+        if eid in updated:
+            raise ValueError(f"updateEntities lists id {eid!r} twice.")
+        old = merged[index[eid]]
+        new = dict(new)
+        for key in ("startPointId", "endPointId", "centerId"):
+            if old.get(key) and key in new:
+                new[key] = old[key]
+        merged[index[eid]] = new
+        updated.append(eid)
+    return merged, updated
 
 
 def _merge(
@@ -211,8 +262,9 @@ def _merge(
         if not cid or cid in removed_constraint_ids_direct:
             continue
         for ref in wire_constraint_refs(c):
-            base = _strip_subpoint(ref)
-            if base in removed_entity_ids:
+            # [bbl-patch] match dotted ids (rect.1.bottom) correctly
+            base = _referenced_id(ref, removed_entity_ids)
+            if base:
                 cascaded.append(CascadedRemoval(constraint_id=cid, referenced=base))
                 cascaded_constraint_ids.add(cid)
                 break
@@ -254,6 +306,7 @@ async def edit_sketch(
     add_entities: Optional[List[Dict[str, Any]]] = None,
     add_constraints: Optional[List[Dict[str, Any]]] = None,
     remove_ids: Optional[List[str]] = None,
+    update_entities: Optional[List[Dict[str, Any]]] = None,
 ) -> EditSketchResult:
     """Fetch + merge + post a sketch edit.
 
@@ -268,6 +321,9 @@ async def edit_sketch(
             AND constraint ids; any constraint referencing a removed
             entity (directly or via `id.subpoint`) cascades out and is
             reported in `cascaded_removals`.
+        update_entities: entity specs whose `id` names an existing entity;
+            each replaces that entity in place, keeping its id, sub-point
+            ids and constraints. [bbl-patch]
 
     Returns:
         EditSketchResult with the underlying apply outcome plus a
@@ -282,10 +338,11 @@ async def edit_sketch(
     add_entities = add_entities or []
     add_constraints = add_constraints or []
     remove_ids = remove_ids or []
-    if not (add_entities or add_constraints or remove_ids):
+    update_entities = update_entities or []
+    if not (add_entities or add_constraints or remove_ids or update_entities):
         raise ValueError(
             "edit_sketch called with no diff: pass at least one of "
-            "addEntities, addConstraints, removeIds."
+            "addEntities, addConstraints, removeIds, updateEntities."
         )
 
     base = (
@@ -320,6 +377,26 @@ async def edit_sketch(
     # cascade / remove-by-id logic in _merge resolves cleanly.
     from ..builders.sketch import serialize_entity_spec
     from ..builders.sketch_constraints import serialize as serialize_constraint
+
+    # [bbl-patch] in-place updates first, so removeIds / addEntities in the
+    # same call see the updated list.
+    updated_ids: List[str] = []
+    if update_entities:
+        serialized_updates = []
+        for i, spec in enumerate(update_entities):
+            if not isinstance(spec, dict) or not spec.get("id"):
+                raise ValueError(
+                    f"updateEntities[{i}] must be an object with the `id` of an "
+                    f"existing entity; got {spec!r}"
+                )
+            if spec["id"] in remove_ids:
+                raise ValueError(
+                    f"updateEntities[{i}].id={spec['id']!r} is also in removeIds."
+                )
+            serialized_updates.append(serialize_entity_spec(spec))
+        existing_entities, updated_ids = _apply_updates(
+            existing_entities, serialized_updates
+        )
 
     serialized_add_entities: List[Dict[str, Any]] = []
     for i, spec in enumerate(add_entities):
@@ -397,4 +474,5 @@ async def edit_sketch(
         removed_entity_ids=removed_entity_ids,
         removed_constraint_ids=direct_removed_constraint_ids,
         cascaded_removals=cascaded,
+        updated_entity_ids=updated_ids,
     )

@@ -216,6 +216,26 @@ or via sub-point) gets auto-dropped and reported in
 `cascaded_removals: [{constraint_id, referenced}]`. Read that field
 — otherwise a silent 48→12 constraint scrub bites three turns later.
 
+To move or resize geometry, use `updateEntities` instead of remove +
+add. It replaces each named entity in place and keeps its id,
+sub-points and constraints:
+
+```json
+edit_sketch({
+  "sketchFeatureId": "Fabc_0",
+  "updateEntities": [
+    {"id": "rect.1.top",   "type": "line", "start": [20, 3], "end": [0, 3]},
+    {"id": "rect.1.right", "type": "line", "start": [20, 0], "end": [20, 3]},
+    {"id": "rect.1.left",  "type": "line", "start": [0, 3],  "end": [0, 0]}
+  ]
+})
+```
+
+An extruded part's identity follows the ids of the sketch entities it
+came from. If you give the lines new ids, the part gets a new identity:
+every assembly instance of it loses its part, and every sketch or
+feature on its faces breaks.
+
 ## The entity-first protocol
 
 **Never** sketch on a face, fillet an edge, chamfer an edge, or mate to a face without calling `list_entities` or `describe_part_studio` first and picking the entity by reading its description.
@@ -329,7 +349,6 @@ Copied from a UI-built origin mate. Pass `{"origin": true}` as an occurrence que
 - Making a subassembly flexible is UI-only (right-click the instance, then **Make flexible**).
 - Inserting a subassembly: `add_assembly_instance`, then `transform_instance`. Rotations compose as Rz·Ry·Rx and are applied relative to the current pose.
 - `add_assembly_instances` diffs the instance list before and after, so never run it in parallel with other inserts.
-- `edit_sketch` cascade-removal misses constraints that use `localFirst`/`localSecond`. After removing entities, remove their old constraints by id too, or the sketch reports `SKETCH_MISSING_LOCAL_REFERENCE`.
 - An ADD extrude merges into any body it touches. To keep a new body separate, set `defaultScope: false` and give it an explicit `booleanScope`.
 
 ## Holes

@@ -256,3 +256,73 @@ def test_merge_combined_diff_in_one_call():
     remaining_constraint_ids = {wire_entity_id(c) for c in mc}
     assert remaining_constraint_ids == {"coin_v2"}
     assert any(c.referenced == "line1" for c in cascaded)
+
+
+# ---- [bbl-patch] dotted ids and in-place updates ----------------------------
+
+from onshape_mcp.api.sketch_edit import _apply_updates, _referenced_id  # noqa: E402
+from onshape_mcp.builders.sketch import serialize_entity_spec  # noqa: E402
+
+
+def _wire_constraint(cid, *refs):
+    names = ["localFirst", "localSecond"]
+    return {
+        "btType": "BTMSketchConstraint-2",
+        "entityId": cid,
+        "parameters": [
+            {"btType": "BTMParameterString-149", "parameterId": names[i], "value": r}
+            for i, r in enumerate(refs)
+        ],
+    }
+
+
+def test_referenced_id_matches_dotted_entity_ids():
+    ids = {"rect.1.bottom", "line1"}
+    assert _referenced_id("rect.1.bottom", ids) == "rect.1.bottom"
+    assert _referenced_id("rect.1.bottom.start", ids) == "rect.1.bottom"
+    assert _referenced_id("line1.end", ids) == "line1"
+    assert _referenced_id("rect.1.top", ids) is None
+    assert _referenced_id("rect", ids) is None
+
+
+def test_merge_cascades_constraints_of_dotted_rectangle_ids():
+    bottom = {"btType": "BTMSketchCurveSegment-155", "entityId": "rect.1.bottom"}
+    left = {"btType": "BTMSketchCurveSegment-155", "entityId": "rect.1.left"}
+    keep = {"btType": "BTMSketchCurveSegment-155", "entityId": "rect.1.top"}
+    perp = _wire_constraint("rect.1.perpendicular", "rect.1.bottom", "rect.1.left")
+    corner = _wire_constraint("rect.1.corner0", "rect.1.bottom.start", "rect.1.left.end")
+    other = _wire_constraint("rect.1.horizontal", "rect.1.top")
+    ents, cons, _, cascaded = _merge(
+        [bottom, left, keep], [perp, corner, other], [], [], ["rect.1.bottom", "rect.1.left"]
+    )
+    assert [wire_entity_id(e) for e in ents] == ["rect.1.top"]
+    assert [wire_entity_id(c) for c in cons] == ["rect.1.horizontal"]
+    assert {c.constraint_id for c in cascaded} == {"rect.1.perpendicular", "rect.1.corner0"}
+
+
+def test_apply_updates_replaces_in_place_and_keeps_point_ids():
+    old_top = {
+        "btType": "BTMSketchCurveSegment-155",
+        "entityId": "rect.1.top",
+        "startPointId": "rect.1.top.start",
+        "endPointId": "rect.1.top.end",
+    }
+    other = {"btType": "BTMSketchCurveSegment-155", "entityId": "rect.1.left"}
+    new = serialize_entity_spec(
+        {"type": "line", "id": "rect.1.top", "start": [10, 3], "end": [0, 3]}
+    )
+    merged, updated = _apply_updates([old_top, other], [new])
+    assert updated == ["rect.1.top"]
+    assert [wire_entity_id(e) for e in merged] == ["rect.1.top", "rect.1.left"]
+    assert merged[0]["startPointId"] == "rect.1.top.start"
+    assert merged[0]["geometry"]["pntY"] == pytest.approx(0.003)
+
+
+def test_apply_updates_rejects_unknown_and_duplicate_ids():
+    line = {"btType": "BTMSketchCurveSegment-155", "entityId": "line1"}
+    spec = serialize_entity_spec({"type": "line", "id": "nope", "start": [0, 0], "end": [1, 0]})
+    with pytest.raises(ValueError, match="not on the sketch"):
+        _apply_updates([line], [spec])
+    spec = serialize_entity_spec({"type": "line", "id": "line1", "start": [0, 0], "end": [1, 0]})
+    with pytest.raises(ValueError, match="twice"):
+        _apply_updates([line], [spec, spec])

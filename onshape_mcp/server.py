@@ -1416,6 +1416,13 @@ async def list_tools() -> list[Tool]:
                 "carry a non-empty `id` string and ids may not collide with "
                 "anything already on the wire. To retarget an id, removeIds "
                 "it first and then addEntities it back.\n\n"
+                # [bbl-patch]
+                "To MOVE or RESIZE existing geometry use `updateEntities`: "
+                "it replaces each named entity in place, keeping its id, "
+                "sub-points and constraints. Prefer it over remove + add: "
+                "an extruded part's identity follows its sketch entity ids, "
+                "so new ids give the part a new identity and break every "
+                "assembly instance and face reference to it.\n\n"
                 "removeIds is a single bag matched against entity ids AND "
                 "constraint ids. Cascade: any constraint whose `entities`/"
                 "`entity` (or sub-point ref like `line1.start`) names an "
@@ -1461,6 +1468,21 @@ async def list_tools() -> list[Tool]:
                             "User ids to drop. Matches entities AND constraints. "
                             "Constraints referencing a removed entity cascade "
                             "out and are reported in cascaded_removals."
+                        ),
+                    },
+                    # [bbl-patch]
+                    "updateEntities": {
+                        "type": "array",
+                        "default": [],
+                        "items": {"type": "object"},
+                        "description": (
+                            "Entity specs (same shape as addEntities) whose "
+                            "`id` names an existing entity, e.g. "
+                            "{type:'line', id:'rect.1.top', start:[..], end:[..]}. "
+                            "Each replaces that entity in place; its id, "
+                            "sub-points and constraints are kept. The solver "
+                            "re-solves from the new positions, so change any "
+                            "dimension that would pull it back."
                         ),
                     },
                 },
@@ -4826,6 +4848,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 add_entities=arguments.get("addEntities") or [],
                 add_constraints=arguments.get("addConstraints") or [],
                 remove_ids=arguments.get("removeIds") or [],
+                update_entities=arguments.get("updateEntities") or [],  # [bbl-patch]
             )
             apply = result.apply
             payload = {
@@ -4843,6 +4866,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                     {"constraint_id": c.constraint_id, "referenced": c.referenced}
                     for c in result.cascaded_removals
                 ],
+                "updated_entity_ids": result.updated_entity_ids,  # [bbl-patch]
                 "tool": "edit_sketch",
             }
             # Use the standard hint surface so enum-specific advice
