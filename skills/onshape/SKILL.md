@@ -258,6 +258,13 @@ Parametric variables live in a separate **Variable Studio** element, not in the 
 - For parametric hole positions, use **two explicit coordinates per hole**. Write `#hole_offset` and `#minus_hole_offset` variables, set the second to `-hole_offset` in your VS, and pass them as separate values in each hole's `center` field: `center: ["#hole_offset", "#hole_offset"]` for the +,+ corner, `["#minus_hole_offset", "#hole_offset"]` for -,+, etc. Bare numbers still work for non-parametric cases.
 - The `variableRadius` path is safe — it uses a RADIUS constraint that resolves correctly.
 
+## Purchased subassemblies in a structured BOM
+
+<!-- [bbl-patch] -->
+To list a bought-in unit as one purchasing line, right-click the purchased subassembly tab in Onshape and choose **Properties**. Set **Subassembly BOM behavior** to **Show assembly only** and save. Open the **Structured** BOM in the parent assembly and verify that the unit has one row with the expected quantity and its internal components are omitted.
+
+This is an assembly-tab property. The current MCP set_part_properties tool edits individual parts. When working through that toolset, ask the user to apply the tab setting and report it as pending until verified.
+
 ## Assemblies: mating parts already in place
 
 Learned the hard way on a 160-instance machine assembly (2026-12). Read before mating anything.
