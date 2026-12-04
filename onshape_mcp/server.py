@@ -66,6 +66,7 @@ from .analysis.positioning import get_assembly_positions, set_absolute_position,
 from .analysis.occurrences import flatten_occurrences, format_compact, format_grouped, group_by_part
 from .builders.assembly_feature import build_assembly_feature, build_assembly_group
 from .analysis.instance_array import placement_matrix, resolve_placements
+from .analysis.mate_in_place import connector_offset, connector_payload, mate_payload, world_transforms
 from .api.metadata import PartMetadataManager
 
 # Configure loguru to output to stderr
@@ -141,6 +142,7 @@ list_entities, or from create_offset_plane).
 - add_assembly_instances — N positioned instances of one part in one call (Onshape's API cannot create assembly patterns; repeats are instances of the same part)
 - create_fastened_mate / _revolute_mate / _cylindrical_mate / _slider_mate / _mate_connector
 - create_assembly_group — rigid Group of instances (one feature instead of N-1 fastened mates)
+- fasten_in_place — fastened / slider / revolute mates between instances where they already sit (nothing moves), with limits
 - create_assembly_feature — any assembly feature from typed params (occurrence queries)
 - transform_instance / set_instance_position / align_instance_to_face
 - get_assembly (compact:true / groupByPart:true for world positions at every depth) / get_assembly_features (raw:true) / get_assembly_positions
@@ -1482,6 +1484,7 @@ async def list_tools() -> list[Tool]:
                 "(e.g. projectCurves, thicken, loft, fitSpline, fillet) from a typed "
                 "parameter list. Parameter items: {id,type:'enum',enumName,value} | "
                 "{id,type:'quantity',expression:'1 mm'} | {id,type:'boolean',value} | "
+                "{id,type:'nullableQuantity',expression:'1 mm',isNull?} (e.g. mate limits limitZMin/limitZMax) | "
                 "{id,type:'string',value} | {id,type:'query',queries:[Q]} | "
                 "{id,type:'array',items:[[param,...],...]}. Query Q: "
                 "{sketchRegions:sketchFeatureId} | {createdBy:featureId, entityType:EDGE|FACE|BODY|VERTEX} | "
@@ -1986,6 +1989,48 @@ async def list_tools() -> list[Tool]:
                     "name": {"type": "string", "default": "Group"},
                 },
                 "required": ["documentId", "workspaceId", "elementId", "instanceIds"],
+            },
+        ),
+        Tool(
+            name="fasten_in_place",
+            description=(
+                "Mate top-level assembly instances exactly where they already sit -- nothing moves. "
+                "Use after placing parts with add_assembly_instances / transform_instance. Each "
+                "instance gets a mate connector on its part origin, shifted onto a shared world "
+                "`point` (default world origin) with its Z along world `axis` (default Z); connectors "
+                "are reused per (instance, point, axis, datumOffset). Mate `type` FASTENED (default), "
+                "SLIDER, CYLINDRICAL or REVOLUTE; `axis` is the motion axis. `datumOffset` (mm, SLIDER / "
+                "CYLINDRICAL) shifts the second instance's connector so the mate "
+                "reads that value in the current pose. `limits` [min,max] (mm; deg for REVOLUTE). "
+                "Instances needing a compound rotation are rejected. Do not mate two members of the "
+                "same Group. Returns one {ok,status,feature_id} per mate."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Assembly element ID"},
+                    "mates": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "first": {"type": "string", "description": "Instance id (the moving side for SLIDER/REVOLUTE)"},
+                                "second": {"type": "string", "description": "Instance id"},
+                                "name": {"type": "string"},
+                                "type": {"type": "string", "enum": ["FASTENED", "SLIDER", "CYLINDRICAL", "REVOLUTE"]},
+                                "axis": {"type": "string", "enum": ["X", "Y", "Z"]},
+                                "point": {"type": "array", "items": {"type": "number"}, "description": "World point in mm (pivot for REVOLUTE)"},
+                                "datumOffset": {"type": "number", "description": "mm; mate value in the current pose (SLIDER/CYLINDRICAL)"},
+                                "limits": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                            },
+                            "required": ["first", "second"],
+                        },
+                    },
+                },
+                "required": ["documentId", "workspaceId", "elementId", "mates"],
             },
         ),
         Tool(
@@ -5118,6 +5163,60 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             return [TextContent(type="text", text=f"Error getting body details: API returned {e.response.status_code}.")]
         except Exception as e:
             return [TextContent(type="text", text=f"Error getting body details: {str(e)}")]
+
+    elif name == "fasten_in_place":
+        # [bbl-patch] mate instances where they sit: PART_ORIGIN connectors shifted to a shared point.
+        doc_id, ws_id, asm_eid = arguments["documentId"], arguments["workspaceId"], arguments["elementId"]
+        try:
+            definition = await assembly_manager.get_assembly_definition(doc_id, ws_id, asm_eid)
+            frames = world_transforms(definition)
+            connectors: dict = {}
+            results = []
+
+            async def _connector(inst: str, point, axis: str, along: float) -> str:
+                key = (inst, tuple(point), axis, along)
+                if key in connectors:
+                    return connectors[key]
+                if inst not in frames:
+                    raise ValueError(f"instance {inst!r} is not a top-level part instance")
+                rot, trans = frames[inst]
+                local, rotation = connector_offset(rot, trans, point, axis, along)
+                res = await apply_assembly_feature_and_check(
+                    client, doc_id, ws_id, asm_eid,
+                    connector_payload(inst, f"MC {inst[:6]} {axis}{'' if not along else f' {along:+g}'}", local, rotation),
+                )
+                if not res.ok:
+                    raise RuntimeError(f"connector on {inst} failed: {res.status} {res.error_message}")
+                connectors[key] = res.feature_id
+                return res.feature_id
+
+            for i, m in enumerate(arguments["mates"]):
+                mtype = m.get("type", "FASTENED")
+                axis = m.get("axis", "Z")
+                point = [float(v) for v in m.get("point", [0, 0, 0])]
+                datum = float(m.get("datumOffset", 0.0))
+                mname = m.get("name") or f"{mtype.title()} {i + 1}"
+                try:
+                    mc1 = await _connector(m["first"], point, axis, 0.0)
+                    mc2 = await _connector(m["second"], point, axis, -datum)
+                    res = await apply_assembly_feature_and_check(
+                        client, doc_id, ws_id, asm_eid,
+                        mate_payload(mname, mtype, mc1, mc2, m.get("limits")),
+                    )
+                    results.append({"name": mname, "ok": res.ok, "status": res.status,
+                                    "feature_id": res.feature_id, "error_message": res.error_message})
+                except Exception as e:  # keep going; report per mate
+                    results.append({"name": mname, "ok": False, "status": "EXCEPTION",
+                                    "feature_id": "", "error_message": str(e)})
+            ok = all(r["ok"] for r in results)
+            payload = {"ok": ok, "status": "OK" if ok else "ERROR", "mates": results,
+                       "connectors_created": len(connectors), "tool": name}
+            return [TextContent(type="text", text=json.dumps(payload, indent=1))]
+        except httpx.HTTPStatusError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
+        except Exception as e:
+            logger.exception("Unexpected error in fasten_in_place")
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
 
     elif name in ("create_assembly_group", "create_assembly_feature"):
         # [bbl-patch]

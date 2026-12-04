@@ -57,3 +57,21 @@ def test_group_payload_matches_ui_built_group():
 def test_group_needs_two_occurrences():
     with pytest.raises(ValueError):
         build_assembly_group("x", [["only"]])
+
+
+def test_slider_limits_use_nullable_quantity():
+    # Mate limits are BTMParameterNullableQuantity-807; a plain quantity 400s. [bbl-patch]
+    f = build_assembly_feature(
+        "mate", "Lift",
+        [
+            {"id": "mateType", "type": "enum", "enumName": "Mate type", "value": "SLIDER"},
+            {"id": "limitsEnabled", "type": "boolean", "value": True},
+            {"id": "limitZMin", "type": "nullableQuantity", "expression": "-10 mm"},
+            {"id": "limitZMax", "type": "nullableQuantity", "isNull": True},
+        ],
+        bt_type="BTMMate-64",
+    )["feature"]
+    _, _, zmin, zmax = f["parameters"]
+    assert zmin["btType"] == "BTMParameterNullableQuantity-807"
+    assert zmin["expression"] == "-10 mm" and zmin["isNull"] is False
+    assert zmax["isNull"] is True and zmax["expression"] == ""

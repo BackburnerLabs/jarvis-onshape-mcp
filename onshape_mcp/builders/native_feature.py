@@ -57,6 +57,13 @@ def build_param(p: Dict[str, Any]) -> Dict[str, Any]:
                     "units": "", "expression": str(p["expression"]), "parameterId": pid}
         return {"btType": "BTMParameterQuantity-147", "isInteger": isinstance(p["value"], int),
                 "value": p["value"], "units": "", "expression": str(p["value"]), "parameterId": pid}
+    if t == "nullableQuantity":
+        # e.g. mate limits (limitZMin/limitZMax): a plain quantity is rejected
+        # with "does not match its feature spec". [bbl-patch]
+        is_null = bool(p.get("isNull", False))
+        return {"btType": "BTMParameterNullableQuantity-807", "isInteger": False, "value": 0.0,
+                "units": "", "expression": "" if is_null else str(p["expression"]),
+                "isNull": is_null, "nullValue": "", "parameterId": pid}
     if t == "boolean":
         return {"btType": "BTMParameterBoolean-144", "value": bool(p["value"]), "parameterId": pid}
     if t == "string":
