@@ -177,6 +177,37 @@ class DrawingSectionManager:
             f"/api/v9/drawings/d/{document_id}/w/{workspace_id}/e/{element_id}/views"
         )
 
+    # [bbl-patch] Address one sheet by its stable logical ID from the drawing export.
+    async def set_sheet_scale(
+        self, document_id: str, workspace_id: str, element_id: str,
+        sheet_index: int, numerator: float, denominator: float,
+    ) -> Dict[str, Any]:
+        drawing = await self.translate_drawing_to_png(
+            document_id, workspace_id, element_id, format_name="DRAWING_JSON"
+        )
+        if not drawing.ok:
+            raise RuntimeError(f"Could not read drawing sheets: {drawing.error_message}")
+        sheets = json.loads(drawing.data)["sheets"]
+        sheet = next((s for s in sheets if s["sheetDetails"]["index"] == sheet_index), None)
+        if sheet is None:
+            raise ValueError(f"No drawing sheet with index {sheet_index}")
+        sheet_id = sheet["sheetDetails"]["logicalId"]
+        # Onshape spells the denominator field 'denumerator' in drawing JSON.
+        scale = {"scaleSource": "Custom", "numerator": numerator, "denumerator": denominator}
+        request_id = await self._post_modify(
+            document_id, workspace_id, element_id,
+            description=f"Set sheet {sheet_index} scale to {numerator}:{denominator}",
+            json_requests=[{
+                "messageName": "onshapeEditSheets", "formatVersion": _MSG_FORMAT_VERSION,
+                "sheets": [{"sheetDetails": {"logicalId": sheet_id}, "scale": scale}],
+            }],
+        )
+        result = await self._poll_modify(request_id)
+        if not result.ok or any(r.error_message or r.status.lower() == "failed" for r in result.results):
+            raise RuntimeError(f"Sheet scale change {request_id}: {result.request_state}, {result.raw.get('output')}")
+        return {"ok": True, "sheetIndex": sheet_index, "sheetId": sheet_id,
+                "numerator": numerator, "denominator": denominator}
+
     async def delete_drawing(
         self,
         document_id: str,

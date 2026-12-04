@@ -827,6 +827,23 @@ async def list_tools() -> list[Tool]:
                 "required": ["documentId", "workspaceId", "elementId"],
             },
         ),
+        # [bbl-patch] Sheet scale changes the layout of views that inherit it.
+        Tool(
+            name="set_drawing_sheet_scale",
+            description="Set a sheet's scale as drawing length to model length. Check view spacing and room for dimensions on the rendered sheet.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Drawing element ID"},
+                    "sheetIndex": {"type": "integer", "minimum": 1, "default": 1},
+                    "numerator": {"type": "number", "exclusiveMinimum": 0},
+                    "denominator": {"type": "number", "exclusiveMinimum": 0},
+                },
+                "required": ["documentId", "workspaceId", "elementId", "numerator", "denominator"],
+            },
+        ),
         # === Assembly Tools ===
         Tool(
             name="create_assembly",
@@ -4108,7 +4125,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             }, indent=2))]
 
     # [bbl-patch] Reuse the drawing lifecycle manager for persistent drawings.
-    elif name in ("create_drawing", "get_drawing_views"):
+    elif name in ("create_drawing", "get_drawing_views", "set_drawing_sheet_scale"):
         manager = DrawingSectionManager(client)
         try:
             if name == "create_drawing":
@@ -4121,6 +4138,11 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                     template=arguments.get("template"),  # [bbl-patch]
                 )
                 result = {"ok": True, "element_id": drawing_id}
+            elif name == "set_drawing_sheet_scale":  # [bbl-patch]
+                result = await manager.set_sheet_scale(
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                    arguments.get("sheetIndex", 1), arguments["numerator"], arguments["denominator"],
+                )
             else:
                 result = await manager.get_drawing_views(
                     arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
