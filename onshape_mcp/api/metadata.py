@@ -39,6 +39,30 @@ class PartMetadataManager:
     def __init__(self, client: OnshapeClient):
         self.client = client
 
+    # [bbl-patch] Assembly BOM behavior is an element-level enum.
+    async def set_assembly_bom_behavior(self, did: str, wid: str, eid: str, behavior: str) -> Dict[str, Any]:
+        path = f"/api/v6/metadata/d/{did}/w/{wid}/e/{eid}"
+        metadata = await self.client.get(path)
+        if metadata.get("mimeType") != "onshape/assembly":
+            raise ValueError("Expected an assembly element")
+        prop = next((p for p in metadata["properties"] if p.get("name") == "Subassembly BOM behavior"), None)
+        if not prop or not prop.get("editable"):
+            raise ValueError("Subassembly BOM behavior is missing or read-only")
+        choices = {e["label"].casefold(): e for e in prop.get("enumValues") or []}
+        choice = choices.get(behavior.strip().casefold())
+        if choice is None:
+            raise ValueError("Available behaviors: " + ", ".join(e["label"] for e in choices.values()))
+        changed = prop.get("value") != choice["value"]
+        if changed:
+            await self.client.post(path, data={"properties": [
+                {"propertyId": prop["propertyId"], "value": choice["value"]}
+            ]})
+            saved = await self.client.get(path)
+            if not any(p.get("propertyId") == prop["propertyId"] and p.get("value") == choice["value"]
+                       for p in saved["properties"]):
+                raise ValueError("Saved subassembly BOM behavior did not match the requested value")
+        return {"ok": True, "behavior": choice["label"], "changed": changed}
+
     @staticmethod
     def _path(did: str, wid: str, eid: str, pid: str) -> str:
         return f"/api/v6/metadata/d/{did}/w/{wid}/e/{eid}/p/{quote(pid, safe='')}"

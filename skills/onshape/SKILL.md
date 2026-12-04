@@ -263,7 +263,7 @@ Parametric variables live in a separate **Variable Studio** element, not in the 
 <!-- [bbl-patch] -->
 To list a bought-in unit as one purchasing line, right-click the purchased subassembly tab in Onshape and choose **Properties**. Set **Subassembly BOM behavior** to **Show assembly only** and save. Open the **Structured** BOM in the parent assembly and verify that the unit has one row with the expected quantity and its internal components are omitted.
 
-This is an assembly-tab property. The current MCP set_part_properties tool edits individual parts. When working through that toolset, ask the user to apply the tab setting and report it as pending until verified.
+Call `set_assembly_bom_behavior` with the subassembly document, workspace and element IDs and `behavior: "Show Assembly only"`. The tool resolves the display label from live metadata and checks the saved value. Inspect the parent structured BOM separately to verify the purchasing row and quantity.
 
 ## Assemblies: mating parts already in place
 

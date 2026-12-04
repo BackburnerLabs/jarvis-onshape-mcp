@@ -2061,6 +2061,23 @@ async def list_tools() -> list[Tool]:
                 "required": ["documentId", "workspaceId", "elementId", "featureType", "name", "parameters"],
             },
         ),
+        # [bbl-patch] Set the assembly-tab property and verify the saved value.
+        Tool(
+            name="set_assembly_bom_behavior",
+            description="Set how this subassembly appears in its parent's structured BOM.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Subassembly element ID"},
+                    "behavior": {"type": "string", "enum": [
+                        "Show Assembly and components", "Show Assembly only", "Show components only"
+                    ]},
+                },
+                "required": ["documentId", "workspaceId", "elementId", "behavior"],
+            },
+        ),
         Tool(
             name="set_part_properties",
             description=(
@@ -5294,6 +5311,16 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         except Exception as e:
             logger.exception("Unexpected error in add_assembly_instances")
             return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+
+    elif name == "set_assembly_bom_behavior":
+        # [bbl-patch]
+        try:
+            result = await part_metadata_manager.set_assembly_bom_behavior(
+                arguments["documentId"], arguments["workspaceId"], arguments["elementId"], arguments["behavior"]
+            )
+        except (ValueError, httpx.HTTPError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        return [TextContent(type="text", text=json.dumps(result))]
 
     elif name == "set_part_properties":
         # [bbl-patch]
