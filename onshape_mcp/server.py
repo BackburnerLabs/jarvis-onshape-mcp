@@ -150,7 +150,8 @@ list_entities, or from create_offset_plane).
 - check_assembly_interference
 
 ### Part properties
-- set_part_properties — name, part number, description, vendor via the metadata API
+- set_part_properties — metadata for parts or assemblies. On creation or rename, copy Name into Title 1 when available.
+- While working on a drawing, after changing its source model or properties, call get_drawing_views with refresh=true on that drawing before continuing.
 - export_assembly / export_part_studio (STL / STEP / GLTF / …)
 
 ### FeatureScript
@@ -814,13 +815,14 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="get_drawing_views",
-            description="List the sheets and views of a native drawing.",
+            description="List drawing views. After source edits, use refresh=true to update this drawing from its workspace before continuing.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "documentId": {"type": "string"},
                     "workspaceId": {"type": "string"},
                     "elementId": {"type": "string", "description": "Drawing element ID"},
+                    "refresh": {"type": "boolean", "default": False, "description": "Sync only this drawing before reading its views."},
                 },
                 "required": ["documentId", "workspaceId", "elementId"],
             },
@@ -2124,8 +2126,8 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="set_part_properties",
             description=(
-                "Set part properties (name, part number, description, vendor, ...) on one or "
-                "more parts of a Part Studio through Onshape's metadata API. `parts` is a list "
+                "Set properties on parts or an assembly. For an assembly, supply assemblyProperties "
+                "as a map of property names to values. For parts, `parts` is a list "
                 "of {partId, properties:{name?, partNumber?, description?, vendor?, <any "
                 "property display name>: value}}. Unknown or read-only properties are reported, "
                 "not fatal. Material is not settable here (use FeatureScript setProperty)."
@@ -2135,7 +2137,9 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "documentId": {"type": "string"},
                     "workspaceId": {"type": "string"},
-                    "elementId": {"type": "string", "description": "Part Studio element ID"},
+                    "elementId": {"type": "string", "description": "Part Studio or assembly element ID"},
+                    # [bbl-patch] Alternative to the existing part batch.
+                    "assemblyProperties": {"type": "object", "minProperties": 1},
                     "parts": {
                         "type": "array",
                         "items": {
@@ -2148,7 +2152,8 @@ async def list_tools() -> list[Tool]:
                         },
                     },
                 },
-                "required": ["documentId", "workspaceId", "elementId", "parts"],
+                "required": ["documentId", "workspaceId", "elementId"],
+                "oneOf": [{"required": ["parts"]}, {"required": ["assemblyProperties"]}],
             },
         ),
         Tool(
@@ -4118,7 +4123,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 result = {"ok": True, "element_id": drawing_id}
             else:
                 result = await manager.get_drawing_views(
-                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"]
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                    refresh=arguments.get("refresh", False),  # [bbl-patch]
                 )
             return [TextContent(type="text", text=json.dumps(result))]
         except httpx.HTTPStatusError as e:
@@ -5392,6 +5398,17 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
     elif name == "set_part_properties":
         # [bbl-patch]
         results = []
+        if "assemblyProperties" in arguments:
+            # [bbl-patch] Dispatch element metadata through the same property mapping.
+            try:
+                result = await part_metadata_manager.set(
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                    None, arguments["assemblyProperties"],
+                )
+                payload = {"ok": not result["unknown"], "results": [result]}
+            except (ValueError, httpx.HTTPError) as exc:
+                payload = {"ok": False, "error": str(exc)}
+            return [TextContent(type="text", text=json.dumps(payload))]
         for part in arguments["parts"]:
             try:
                 results.append(await part_metadata_manager.set(

@@ -164,7 +164,15 @@ class DrawingSectionManager:
         return drawing_eid
 
     # [bbl-patch] Inspect the views of an existing drawing without recreating it.
-    async def get_drawing_views(self, document_id: str, workspace_id: str, element_id: str):
+    async def get_drawing_views(
+        self, document_id: str, workspace_id: str, element_id: str, *, refresh: bool = False
+    ):
+        # [bbl-patch] Sync just this drawing to the current workspace before readback.
+        if refresh:
+            await self.client.post(
+                f"/api/v10/documents/d/{document_id}/w/{workspace_id}/syncAppElements",
+                data={"elements": [element_id], "description": "Update drawing from this workspace"},
+            )
         return await self.client.get(
             f"/api/v9/drawings/d/{document_id}/w/{workspace_id}/e/{element_id}/views"
         )

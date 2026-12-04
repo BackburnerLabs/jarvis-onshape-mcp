@@ -15,7 +15,7 @@ Material is a structured value and is not settable through this endpoint;
 set it with FeatureScript `setProperty(... PropertyType.MATERIAL ...)`.
 """
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 from .client import OnshapeClient
@@ -64,17 +64,21 @@ class PartMetadataManager:
         return {"ok": True, "behavior": choice["label"], "changed": changed}
 
     @staticmethod
-    def _path(did: str, wid: str, eid: str, pid: str) -> str:
-        return f"/api/v6/metadata/d/{did}/w/{wid}/e/{eid}/p/{quote(pid, safe='')}"
+    def _path(did: str, wid: str, eid: str, pid: Optional[str]) -> str:
+        # [bbl-patch] Assembly metadata belongs to the element itself.
+        path = f"/api/v6/metadata/d/{did}/w/{wid}/e/{eid}"
+        return path if pid is None else f"{path}/p/{quote(pid, safe='')}"
 
-    async def get(self, did: str, wid: str, eid: str, pid: str) -> Dict[str, Any]:
+    async def get(self, did: str, wid: str, eid: str, pid: Optional[str]) -> Dict[str, Any]:
         return await self.client.get(self._path(did, wid, eid, pid))
 
     async def set(
-        self, did: str, wid: str, eid: str, pid: str, values: Dict[str, Any]
+        self, did: str, wid: str, eid: str, pid: Optional[str], values: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Set properties by display name or alias. Returns {set, unknown}."""
         current = await self.get(did, wid, eid, pid)
+        if pid is None and current.get("mimeType") != "onshape/assembly":
+            raise ValueError("assemblyProperties requires an assembly element")
         by_name = {
             str(p.get("name", "")).lower(): p
             for p in current.get("properties", []) or []
@@ -95,4 +99,5 @@ class PartMetadataManager:
             applied[prop.get("name", display)] = value
         if updates:
             await self.client.post(self._path(did, wid, eid, pid), data={"properties": updates})
-        return {"partId": pid, "set": applied, "unknown": unknown}
+        target = {"elementId": eid} if pid is None else {"partId": pid}
+        return {**target, "set": applied, "unknown": unknown}
