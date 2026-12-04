@@ -12,6 +12,8 @@ Occurrence query OQ:
   {"occurrence": [...], "deterministicIds": ["JHK", ...]}  faces/edges of that occurrence
   {"occurrence": [...], "deterministicIds": [...], "inference": "CENTROID"}
   {"mateConnector": "<featureId>"}                          a mate connector feature
+  {"origin": true}                                          the assembly origin (verified
+                                                            2026-12-04 from a UI origin mate)
 
 Every other parameter type is passed to the native builder unchanged.
 """
@@ -22,6 +24,15 @@ from .native_feature import build_param as _build_native_param
 
 
 def build_occurrence_query(q: Dict[str, Any]) -> Dict[str, Any]:
+    if q.get("origin"):
+        # The UI writes the assembly origin as a feature query on "Origin"
+        # with queryData ORIGIN_Z; an empty queryData does not resolve.
+        return {
+            "btType": "BTMFeatureQueryWithOccurrence-157",
+            "featureId": "Origin",
+            "path": [],
+            "queryData": "ORIGIN_Z",
+        }
     if "mateConnector" in q:
         return {
             "btType": "BTMFeatureQueryWithOccurrence-157",

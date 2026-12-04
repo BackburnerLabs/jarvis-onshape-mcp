@@ -119,6 +119,9 @@ def mate_payload(name: str, mate_type: str, mc_first: str, mc_second: str,
         {"id": "mateType", "type": "enum", "enumName": "Mate type", "value": mate_type},
         {"id": "mateConnectorsQuery", "type": "occurrenceQuery",
          "queries": [{"mateConnector": mc_first}, {"mateConnector": mc_second}]},
+        # false = connector Z axes aligned. Left unset, a slider was later found
+        # stored as true, which flipped the carriage 180 deg (2026-12-04).
+        {"id": "primaryAxisAlignment", "type": "boolean", "value": False},
     ]
     if limits is not None:
         if mate_type == "FASTENED":
