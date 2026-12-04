@@ -786,7 +786,7 @@ async def list_tools() -> list[Tool]:
         # [bbl-patch] Native drawing creation and independent view readback.
         Tool(
             name="create_drawing",
-            description="Create a native drawing from a Part Studio, part, or assembly in this workspace.",
+            description="Create a native drawing. Ask which template to use unless the user already selected one for this project.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -795,6 +795,18 @@ async def list_tools() -> list[Tool]:
                     "elementId": {"type": "string", "description": "Source Part Studio or assembly"},
                     "partId": {"type": "string", "description": "Draw only this Part Studio part"},
                     "name": {"type": "string"},
+                    # [bbl-patch] Keep the template selection separate from the model source.
+                    "template": {
+                        "type": "object",
+                        "description": "User-selected DWT reference. Omit for the Onshape default.",
+                        "properties": {
+                            "documentId": {"type": "string", "minLength": 1},
+                            "workspaceId": {"type": "string", "minLength": 1},
+                            "elementId": {"type": "string", "minLength": 1},
+                        },
+                        "required": ["documentId", "workspaceId", "elementId"],
+                        "additionalProperties": False,
+                    },
                     "views": {"type": "string", "enum": ["one", "four", "suggested"], "default": "four"},
                 },
                 "required": ["documentId", "workspaceId", "elementId", "name"],
@@ -4101,6 +4113,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                     part_studio_element_id=arguments["elementId"],
                     part_id=arguments.get("partId"),
                     views=arguments.get("views", "four"),
+                    template=arguments.get("template"),  # [bbl-patch]
                 )
                 result = {"ok": True, "element_id": drawing_id}
             else:

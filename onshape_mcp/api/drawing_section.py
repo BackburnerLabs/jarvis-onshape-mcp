@@ -133,6 +133,7 @@ class DrawingSectionManager:
         # [bbl-patch] The same endpoint accepts an assembly or a selected part.
         part_id: Optional[str] = None,
         views: Optional[str] = None,
+        template: Optional[Dict[str, str]] = None,  # [bbl-patch]
     ) -> str:
         """POST /drawings/d/{did}/w/{wid}/create — make a new Drawing element.
 
@@ -143,6 +144,13 @@ class DrawingSectionManager:
             "drawingName": drawing_name,
             "elementId": part_studio_element_id,
         }
+        # [bbl-patch] Apply the selected DWT as part of the creation request.
+        if template is not None:
+            body.update({
+                "templateDocumentId": template["documentId"],
+                "templateWorkspaceId": template["workspaceId"],
+                "templateElementId": template["elementId"],
+            })
         if part_id is not None:
             body["partId"] = part_id
         if views is not None:
