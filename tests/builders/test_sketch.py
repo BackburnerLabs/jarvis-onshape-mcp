@@ -149,7 +149,9 @@ class TestSketchBuilder:
         sketch = SketchBuilder(name="TestSketch", plane=SketchPlane.FRONT)
         sketch.add_rectangle((0, 0), (5, 5))
 
-        result = sketch.build(plane_id="test_plane_id")
+        # [bbl-patch] a short deterministic id; ids with "_" or > 8 chars are
+        # treated as feature ids (see test_build_with_feature_id_plane).
+        result = sketch.build(plane_id="JDC")
 
         # Verify top-level structure
         assert "feature" in result
@@ -165,7 +167,23 @@ class TestSketchBuilder:
         assert len(feature["parameters"]) > 0
         plane_param = feature["parameters"][0]
         assert plane_param["parameterId"] == "sketchPlane"
-        assert plane_param["queries"][0]["deterministicIds"] == ["test_plane_id"]
+        assert plane_param["queries"][0]["btType"] == "BTMIndividualQuery-138"
+        assert plane_param["queries"][0]["deterministicIds"] == ["JDC"]
+
+    def test_build_with_feature_id_plane(self):
+        """[bbl-patch] A feature id (e.g. a cPlane's) references the sheet face it created."""
+        sketch = SketchBuilder(name="TestSketch", plane=SketchPlane.FRONT)
+        sketch.add_rectangle((0, 0), (5, 5))
+
+        result = sketch.build(plane_id="FrATX7aNN47hclC_1")
+
+        query = result["feature"]["parameters"][0]["queries"][0]
+        assert query == {
+            "btType": "BTMIndividualCreatedByQuery-137",
+            "featureId": "FrATX7aNN47hclC_1",
+            "entityType": "FACE",
+            "bodyType": "SHEET",
+        }
 
     def test_build_includes_entities_and_constraints(self):
         """Test that build() includes all entities and constraints."""
