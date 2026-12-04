@@ -1,6 +1,6 @@
 ---
 name: onshape
-description: Protocols for driving Onshape CAD via the onshape-mcp plugin. Render-first and entity-first workflows, unit + coordinate conventions, iteration discipline, when to reach for FeatureScript, and the gotchas (REMOVE-on-face auto-flip, Variable Studios as separate elements, deterministic ID remapping). Load before building anything in Onshape — the plugin's MCP tool surface makes more sense with this doc in context.
+description: Protocols for driving Onshape CAD via the onshape-mcp plugin. Render-first and entity-first workflows, unit + coordinate conventions, iteration discipline, when to reach for FeatureScript, and the gotchas (REMOVE-on-face auto-flip, Variable Studios as separate elements, deterministic ID remapping), plus assembly mating: mating in place, compound/nested connectors, the assembly origin, slider direction. Load before building anything in Onshape — the plugin's MCP tool surface makes more sense with this doc in context.
 ---
 
 # Jarvis Onshape MCP — Claude Skill Guide
@@ -257,6 +257,46 @@ Parametric variables live in a separate **Variable Studio** element, not in the 
 - Do NOT pass `variableCenter`. It fails silently (sketch still places the seed geometry, so it often *looks* correct until you change the variable).
 - For parametric hole positions, use **two explicit coordinates per hole**. Write `#hole_offset` and `#minus_hole_offset` variables, set the second to `-hole_offset` in your VS, and pass them as separate values in each hole's `center` field: `center: ["#hole_offset", "#hole_offset"]` for the +,+ corner, `["#minus_hole_offset", "#hole_offset"]` for -,+, etc. Bare numbers still work for non-parametric cases.
 - The `variableRadius` path is safe — it uses a RADIUS constraint that resolves correctly.
+
+## Assemblies: mating parts already in place
+
+Learned the hard way on a 160-instance machine assembly (2026-12). Read before mating anything.
+
+**Mate where things sit.** Use `fasten_in_place`. It puts a PART_ORIGIN connector on each instance, shifted onto one shared world point, so fastened, slider and revolute mates move nothing. Face-centre connectors (`create_fastened_mate` / `create_slider_mate`) drag parts together unless the face centres already coincide.
+
+**Onshape snaps a new mate's connectors together.** Any connector offset moves parts, so a new slider always reads 0 in the current pose. Express limits relative to that pose: `datumOffset` shifts the limits, not the connector.
+
+**Fix one instance first (UI only).** With nothing fixed, the solver moves whichever cluster is cheapest. Nudging a carriage lifted the whole frame. The API can't fix instances: ask the user to right-click a base part and choose **Fix**. Recovery when something moved: delete the mate, then `transform_instance` one part of the fastened cluster; the whole cluster follows.
+
+**World poses:** `get_assembly(compact:true)` or `groupByPart:true` gives origins and rotations at every depth, including parts inside subassemblies. `get_assembly_positions` and `check_assembly_interference` only see top-level parts, so they miss anything inside a subassembly.
+
+### Compound rotations and nested parts
+`fasten_in_place` handles single-axis rotations and top-level instances only. For anything else, build both connectors with `create_assembly_feature` (`BTMMateConnector-66`), then the mate (`BTMMate-64`):
+- A part inside a subassembly: `{"occurrence": [subInstId, partOccId], "deterministicIds": [], "inference": "PART_ORIGIN"}`. This works.
+- A connector takes one rotation axis. For a part rotated by R, pick a shared world frame F where both F and Rᵀ·F are single-axis. Example: R = Rz180·Ry-90 gives F = Rz180, so ABOUT_Z 180 goes on the unrotated part and ABOUT_Y 90 on the rotated one. Translation = Rᵀ(P − t) in mm, for shared point P and instance origin t.
+- Check that nothing moved (`get_assembly compact`) after each connector pair and mate.
+
+### The assembly origin
+Copied from a UI-built origin mate. Pass `{"origin": true}` as an occurrence query; the builder emits:
+```
+{"btType": "BTMFeatureQueryWithOccurrence-157", "featureId": "Origin", "queryData": "ORIGIN_Z", "path": []}
+```
+`queryData: ""`, deterministic ids `IA`/`IB`, a connector with no `originQuery`, and a one-connector mate all fail.
+
+### Sliders
+- **Put both connectors on matching geometry.** For a carriage on a rail, use the centres of the two end faces, so Onshape derives the axis from the parts rather than from your rotation maths. Part-origin connectors left a carriage 0.2 mm off-centre and with the opposite sign to what the user expected.
+- **Ask which way positive should run** before setting limits, and say which way you chose.
+- **Always set `primaryAxisAlignment` explicitly: `false` = aligned, `true` = flipped 180°.** A slider created without it was later stored as `true` and spun the carriage end-for-end. Through a flexible subassembly, that turned the parent assembly's lift upside-down.
+- **Probe the direction** by temporarily swapping in a FASTENED mate on the same connectors with `mateOffsetEnabled` and `mateOffsetDistanceZ: 100 mm`, then reading where the part lands. A slider ignores an offset along its own free axis, and `transform_instance` on a mated part returns HTTP 500.
+- Limits use `BTMParameterNullableQuantity-807` (`nullableQuantity`): `limitZMin`/`limitZMax` for sliders, `limitAxialZMin`/`limitAxialZMax` for revolutes.
+
+### API limits and other traps
+- `update_feature` is Part Studio only. To change an assembly mate, run `delete_feature(elementType: "ASSEMBLY")` and recreate it. Without `elementType` the delete goes to the Part Studio endpoint and returns 400.
+- Making a subassembly flexible is UI-only (right-click the instance, then **Make flexible**).
+- Inserting a subassembly: `add_assembly_instance`, then `transform_instance`. Rotations compose as Rz·Ry·Rx and are applied relative to the current pose.
+- `add_assembly_instances` diffs the instance list before and after, so never run it in parallel with other inserts.
+- `edit_sketch` cascade-removal misses constraints that use `localFirst`/`localSecond`. After removing entities, remove their old constraints by id too, or the sketch reports `SKETCH_MISSING_LOCAL_REFERENCE`.
+- An ADD extrude merges into any body it touches. To keep a new body separate, set `defaultScope: false` and give it an explicit `booleanScope`.
 
 ## When to use FeatureScript
 
