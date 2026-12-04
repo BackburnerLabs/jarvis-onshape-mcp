@@ -332,9 +332,16 @@ Copied from a UI-built origin mate. Pass `{"origin": true}` as an occurrence que
 - `edit_sketch` cascade-removal misses constraints that use `localFirst`/`localSecond`. After removing entities, remove their old constraints by id too, or the sketch reports `SKETCH_MISSING_LOCAL_REFERENCE`.
 - An ADD extrude merges into any body it touches. To keep a new body separate, set `defaultScope: false` and give it an explicit `booleanScope`.
 
+## Holes
+
+Use `create_hole` for bolt, tapped and dowel holes, not a REMOVE extrude: a native Hole carries its standard and size into drawing callouts.
+- Sketch points (`{type:"point", id, at:[x,y]}`) or circles where the holes go, on the face or plane the hole starts from, then pass `locationSketchIds`. Every point and circle centre in those sketches gets a hole, so keep other geometry out of them.
+- The REST API does not run Onshape's hole editing logic, so the tool writes the sizes itself. ISO metric is automatic: tapped M16 gets coarse pitch 2.00 mm and a 14 mm tap drill (D − P); clearance holes follow ISO 273 Close/Normal/Loose. For other standards, fine pitches or 50% engagement, pass `diameter` (the tap drill for a tapped hole).
+- The merge scope defaults to every part in the studio. Pass `scopePartIds` when parts overlap.
+
 ## When to use FeatureScript
 
-The plugin wraps sketches, extrudes, revolves, thickens, fillets, chamfers, patterns, booleans, mates, **shells** (`create_shell`), and **offset planes** (`create_offset_plane`). Anything else — threads (ISO, UTS), drafts, lofts, sweeps, helical cuts, patterns along a path, variable-radius fillets — needs FeatureScript via `write_featurescript_feature`.
+The plugin wraps sketches, extrudes, revolves, thickens, fillets, chamfers, patterns, booleans, mates, **shells** (`create_shell`), **offset planes** (`create_offset_plane`), and **holes** (`create_hole`). Anything else — threads (ISO, UTS), drafts, lofts, sweeps, helical cuts, patterns along a path, variable-radius fillets — needs FeatureScript via `write_featurescript_feature`.
 
 ## When to write a FeatureScript custom feature
 

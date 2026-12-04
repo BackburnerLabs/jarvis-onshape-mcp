@@ -11,6 +11,7 @@ Parameter spec items:
   {"id": "...", "type": "string", "value": "..."}
   {"id": "...", "type": "query", "queries": [Q, ...]}
   {"id": "...", "type": "array", "items": [[param, ...], ...]}
+  {"id": "...", "type": "lookup", "value": {"standard": "ISO", ...}}   # lookup-table path
 Query Q:
   {"sketchRegions": "<sketchFeatureId>"}
   {"createdBy": "<featureId>", "entityType": "EDGE"|"FACE"|"BODY"|"VERTEX"}
@@ -64,6 +65,11 @@ def build_param(p: Dict[str, Any]) -> Dict[str, Any]:
         return {"btType": "BTMParameterNullableQuantity-807", "isInteger": False, "value": 0.0,
                 "units": "", "expression": "" if is_null else str(p["expression"]),
                 "isNull": is_null, "nullValue": "", "parameterId": pid}
+    if t == "lookup":
+        # Lookup-table path, e.g. the hole standard {"standard": "ISO", "type": "Tapped",
+        # "size": "M16", "pitch": "2.00 mm", "engagement": "75%"}. [bbl-patch]
+        return {"btType": "BTMParameterLookupTablePath-1419", "namespace": "",
+                "value": dict(p["value"]), "parameterId": pid}
     if t == "boolean":
         return {"btType": "BTMParameterBoolean-144", "value": bool(p["value"]), "parameterId": pid}
     if t == "string":

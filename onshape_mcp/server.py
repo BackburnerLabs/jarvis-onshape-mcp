@@ -60,6 +60,7 @@ from .builders.chamfer import ChamferBuilder, ChamferType
 from .builders.shell import ShellBuilder
 from .builders.loft import LoftBuilder
 from .builders.native_feature import build_native_feature
+from .builders.hole import build_hole  # [bbl-patch]
 from .builders.offset_plane import OffsetPlaneBuilder
 from .builders.revolve import RevolveBuilder, RevolveType
 from .builders.pattern import LinearPatternBuilder, CircularPatternBuilder
@@ -119,6 +120,7 @@ list_entities, or from create_offset_plane).
 - create_extrude — BLIND or SYMMETRIC; NEW / ADD / REMOVE / INTERSECT
 - create_revolve / create_thicken
 - create_fillet / create_chamfer
+- create_hole — native Hole on sketch points: clearance / tapped / drilled, simple / counterbore / countersink, through / blind / up-to-next; ISO metric sizes filled in automatically
 - create_shell — hollow a body; pass faceIds to remove; inward by default (bbox preserved)
 - create_offset_plane — signed offset from a datum (Front/Top/Right) or a face; pass feature_id as faceId into any sketch primitive
 - create_boolean — union / subtract / intersect existing bodies
@@ -1607,6 +1609,66 @@ async def list_tools() -> list[Tool]:
                 "required": ["documentId", "workspaceId", "elementId", "distance", "edgeIds"],
             },
         ),
+        # [bbl-patch] Native Hole feature.
+        Tool(
+            name="create_hole",
+            description=(
+                "Create a native Onshape Hole (shows as a hole with a callout on drawings) at "
+                "sketch points. Sketch them first (create_sketch with {type:'point', id, "
+                "at:[x,y]} entities, or circles: every point and circle centre in the sketch "
+                "gets a hole) on the face or plane the hole starts from; the hole drills into "
+                "the material against the sketch normal "
+                "(oppositeDirection flips it). standard ISO | ANSI | DIN | Custom; holeType "
+                "Clearance | Tapped | Drilled. ISO metric sizes are filled in for you: "
+                "Tapped M16 -> coarse pitch 2.00 mm, tap drill 14 mm (D-P); Clearance M16 + "
+                "fit Close|Normal|Loose -> ISO 273 (17 / 17.5 / 18.5). Other standards, "
+                "fine pitches and 50% engagement need `diameter` (the cut size; the tap drill "
+                "for a tapped hole). Custom needs `diameter`. style SIMPLE | C_BORE (cBoreDiameter, "
+                "cBoreDepth) | C_SINK (cSinkDiameter, cSinkAngle). endStyle THROUGH | BLIND "
+                "(depth) | UP_TO_NEXT. A blind tapped hole needs tappedDepth. scopePartIds "
+                "(part ids from get_parts) defaults to every part in the Part Studio. Returns "
+                "the standard {ok, status, feature_id, changes?} contract plus the resolved sizes."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Part Studio element ID"},
+                    "name": {"type": "string", "default": "Hole"},
+                    "locationSketchIds": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Sketch feature ids; every point and circle centre in them gets a hole.",
+                    },
+                    "locationVertexIds": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Deterministic ids of vertices / sketch points.",
+                    },
+                    "scopePartIds": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Parts to cut (get_parts ids). Default: all parts in the studio.",
+                    },
+                    "standard": {"type": "string", "enum": ["ISO", "ANSI", "DIN", "Custom"], "default": "Custom"},
+                    "holeType": {"type": "string", "enum": ["Clearance", "Tapped", "Drilled"], "default": "Clearance"},
+                    "size": {"type": "string", "description": "Nominal size, e.g. 'M16', '1/4', or a drill size '6.8'."},
+                    "pitch": {"type": ["number", "string"], "description": "Thread pitch: '1.5 mm' (ISO, default coarse) or '20 tpi' (ANSI)."},
+                    "fit": {"type": "string", "enum": ["Close", "Normal", "Loose"], "default": "Normal"},
+                    "engagement": {"type": "string", "enum": ["50%", "75%"], "default": "75%"},
+                    "diameter": {"type": ["number", "string"], "description": "Cut diameter override (tap drill for tapped). Bare numbers are mm."},
+                    "style": {"type": "string", "enum": ["SIMPLE", "C_BORE", "C_SINK"], "default": "SIMPLE"},
+                    "endStyle": {"type": "string", "enum": ["THROUGH", "BLIND", "UP_TO_NEXT"], "default": "THROUGH"},
+                    "depth": {"type": ["number", "string"], "description": "Hole depth for BLIND."},
+                    "tappedDepth": {"type": ["number", "string"], "description": "Thread depth; omit to tap a through hole all the way."},
+                    "cBoreDiameter": {"type": ["number", "string"]},
+                    "cBoreDepth": {"type": ["number", "string"]},
+                    "cSinkDiameter": {"type": ["number", "string"]},
+                    "cSinkAngle": {"type": ["number", "string"], "default": 90},
+                    "tipAngle": {"type": ["number", "string"], "default": 118},
+                    "oppositeDirection": {"type": "boolean", "default": False},
+                },
+                "required": ["documentId", "workspaceId", "elementId"],
+            },
+        ),
         Tool(
             name="create_native_feature",
             description=(
@@ -1616,6 +1678,7 @@ async def list_tools() -> list[Tool]:
                 "{id,type:'quantity',expression:'1 mm'} | {id,type:'boolean',value} | "
                 "{id,type:'nullableQuantity',expression:'1 mm',isNull?} (e.g. mate limits limitZMin/limitZMax) | "
                 "{id,type:'string',value} | {id,type:'query',queries:[Q]} | "
+                "{id,type:'lookup',value:{standard:'ISO',...}} (lookup-table path) | "
                 "{id,type:'array',items:[[param,...],...]}. Query Q: "
                 "{sketchRegions:sketchFeatureId} | {createdBy:featureId, entityType:EDGE|FACE|BODY|VERTEX} | "
                 "{deterministicIds:[...]}. Omitted parameters take Onshape defaults. "
@@ -4955,6 +5018,58 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
         except Exception as e:
             logger.exception("Unexpected error creating chamfer")
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+
+    elif name == "create_hole":
+        # [bbl-patch] Native Hole feature; sizes resolved by builders/hole.py.
+        try:
+            did, wid, eid = arguments["documentId"], arguments["workspaceId"], arguments["elementId"]
+            notes: list[str] = []
+            scope = arguments.get("scopePartIds")
+            if not scope:
+                parts = await partstudio_manager.get_parts(did, wid, eid)
+                scope = [p["partId"] for p in parts if p.get("partId")]
+                notes.append(f"scope: all {len(scope)} part(s) in the Part Studio")
+            built = build_hole(
+                name=arguments.get("name", "Hole"),
+                location_sketch_ids=arguments.get("locationSketchIds"),
+                location_vertex_ids=arguments.get("locationVertexIds"),
+                scope_part_ids=scope,
+                standard=arguments.get("standard", "Custom"),
+                hole_type=arguments.get("holeType", "Clearance"),
+                size=arguments.get("size"),
+                pitch=arguments.get("pitch"),
+                fit=arguments.get("fit", "Normal"),
+                engagement=arguments.get("engagement", "75%"),
+                diameter=arguments.get("diameter"),
+                style=arguments.get("style", "SIMPLE"),
+                end_style=arguments.get("endStyle", "THROUGH"),
+                depth=arguments.get("depth"),
+                tapped_depth=arguments.get("tappedDepth"),
+                cbore_diameter=arguments.get("cBoreDiameter"),
+                cbore_depth=arguments.get("cBoreDepth"),
+                csink_diameter=arguments.get("cSinkDiameter"),
+                csink_angle=arguments.get("cSinkAngle", 90),
+                tip_angle=arguments.get("tipAngle", 118),
+                opposite_direction=bool(arguments.get("oppositeDirection", False)),
+            )
+            res = built["resolved"]
+            notes.append(
+                f"standard {res['lookup']}; cut diameter {res['holeDiameter']:g} mm"
+                + (f", thread major {res['majorDiameter']:g} mm" if res["tapped"] else "")
+            )
+            notes.extend(res["notes"])
+            result = await apply_feature_and_check(
+                client, did, wid, eid, built["payload"],
+                track_changes=bool(arguments.get("trackChanges", True)),
+            )
+            return [TextContent(type="text", text=_feature_apply_json(result, tool_name=name, notes=notes))]
+        except ValueError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+        except httpx.HTTPStatusError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
+        except Exception as e:
+            logger.exception("Unexpected error creating hole")
             return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
 
     elif name == "create_native_feature":
