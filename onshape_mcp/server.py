@@ -22,6 +22,7 @@ from .api.client import OnshapeClient, OnshapeCredentials
 from .api.partstudio import PartStudioManager
 from .api.variables import VariableManager
 from .api.documents import DocumentManager
+from .api.versions import VersionManager  # [bbl-patch]
 from .builders.sketch import SketchBuilder, SketchPlane
 from .api.sketch_inspect import inspect_sketch as _inspect_sketch_feature, list_sketches as _list_sketches
 from .api.sketch_render import render_sketch_png as _render_sketch_png
@@ -98,6 +99,7 @@ call.
 - get_elements / find_part_studios / get_parts — enumerate within a workspace
 - create_part_studio / create_assembly — new elements inside a doc
 - delete_document / delete_feature / delete_feature_by_name — cleanup
+- create_version — preview: true summarizes changes since the last version + draft description; then create (only when the user asks)
 
 ### Sketching
 - create_sketch — multi-primitive sketch. Two modes:
@@ -194,6 +196,7 @@ measurement_manager = MeasurementManager(client)
 describe_manager = DescribeManager(client)
 custom_feature_manager = CustomFeatureManager(client)
 part_metadata_manager = PartMetadataManager(client)
+version_manager = VersionManager(client)  # [bbl-patch]
 
 
 @app.list_tools()
@@ -762,6 +765,41 @@ async def list_tools() -> list[Tool]:
                     "documentId": {"type": "string", "description": "Document ID to delete"},
                 },
                 "required": ["documentId"],
+            },
+        ),
+        # [bbl-patch] Document versions with a change summary since the last version.
+        Tool(
+            name="create_version",
+            description=(
+                "Create a document version, only when the user asks for one. Two steps: "
+                "(1) call with `preview: true` to get what changed since the last version "
+                "(tabs added/removed/renamed; per Part Studio and Assembly the features "
+                "added, removed, renamed, edited, (un)suppressed and instances inserted; "
+                "plus the edit history), a suggested name (V<n>) and a draft description. "
+                "(2) Write a short description from that summary, show it to the user, then "
+                "call again with `name` and `description` to create the version. If "
+                "`description` is omitted the draft is used. Versions cannot be deleted."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string", "description": "Document ID"},
+                    "workspaceId": {"type": "string", "description": "Workspace to version"},
+                    "preview": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Only summarize changes since the last version; create nothing.",
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Version name. Defaults to the suggested V<n>.",
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Version description (max 10000 chars). Defaults to the draft.",
+                    },
+                },
+                "required": ["documentId", "workspaceId"],
             },
         ),
         Tool(
@@ -4029,6 +4067,58 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                     text=f"Error creating document: {str(e)}",
                 )
             ]
+
+    elif name == "create_version":
+        # [bbl-patch] Preview changes since the last version, or create a version.
+        try:
+            doc_id, ws_id = arguments["documentId"], arguments["workspaceId"]
+            summary = await version_manager.summarize_changes(doc_id, ws_id)
+            draft = VersionManager.draft_description(summary)
+            if arguments.get("preview"):
+                last = summary["last_version"]
+                lines = [
+                    "Changes since last version "
+                    + (f"'{last['name']}' ({last['createdAt']})" if last else "(none)")
+                    + ("" if summary["has_changes"] else " -- NO CHANGES"),
+                    f"Suggested name: {summary['suggested_name']}",
+                ]
+                for key, items in summary["elements"].items():
+                    lines.append(f"Tabs {key}: " + "; ".join(items))
+                for label, changes in summary["element_changes"].items():
+                    lines.append(f"{label}:")
+                    for key, items in changes.items():
+                        lines.append(f"  {key}: " + "; ".join(items))
+                if summary["history"]:
+                    lines.append(f"History ({len(summary['history'])} edits, newest first):")
+                    lines += [f"  {h['description']}" for h in summary["history"]]
+                for w in summary["warnings"]:
+                    lines.append(f"Warning: {w}")
+                lines += ["", "Draft description:", draft]
+                return [TextContent(type="text", text="\n".join(lines))]
+
+            if not summary["has_changes"]:
+                summary["warnings"].append("No changes since the last version.")
+            vname = arguments.get("name") or summary["suggested_name"]
+            desc = arguments.get("description") or draft
+            created = await version_manager.create_version(doc_id, ws_id, vname, desc)
+            vid = created.get("id")
+            payload = {
+                "ok": True,
+                "version_id": vid,
+                "name": created.get("name", vname),
+                "description": created.get("description", desc),
+                "microversion": created.get("microversion"),
+                "url": f"{await version_manager.document_web_base(doc_id)}/documents/{doc_id}/v/{vid}",
+                "warnings": summary["warnings"],
+            }
+            return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+        except httpx.HTTPStatusError as e:
+            body = e.response.text[:500]
+            return [TextContent(type="text", text=json.dumps({
+                "ok": False,
+                "error_message": f"HTTP {e.response.status_code}: {body}",
+                "tool": name,
+            }, indent=2))]
 
     elif name == "delete_document":
         try:

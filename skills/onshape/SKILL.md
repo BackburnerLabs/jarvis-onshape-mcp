@@ -258,6 +258,17 @@ Parametric variables live in a separate **Variable Studio** element, not in the 
 - For parametric hole positions, use **two explicit coordinates per hole**. Write `#hole_offset` and `#minus_hole_offset` variables, set the second to `-hole_offset` in your VS, and pass them as separate values in each hole's `center` field: `center: ["#hole_offset", "#hole_offset"]` for the +,+ corner, `["#minus_hole_offset", "#hole_offset"]` for -,+, etc. Bare numbers still work for non-parametric cases.
 - The `variableRadius` path is safe — it uses a RADIUS constraint that resolves correctly.
 
+## Versions
+
+<!-- [bbl-patch] -->
+Create a version only when the user asks for one: versions can't be deleted.
+
+1. Call `create_version` with `preview: true`. It lists what changed since the workspace's last version: tabs added, removed or renamed; per Part Studio and Assembly the features added, removed, renamed, edited or (un)suppressed and the instances inserted or removed; and the edit history. It also returns a suggested name (`V<n>`) and a draft description.
+2. Write the description from that summary: a few short lines on what changed and why, in the user's terms. Leave out failed attempts that the net diff shows were undone. Show the name and description to the user.
+3. Call `create_version` again with `name` and `description`. Report the version URL it returns.
+
+The history comes from Onshape's document history, which returns at most 50 edits. When the preview warns that it was cut off, rely on the feature diff. If the preview says NO CHANGES, tell the user before you create a version anyway.
+
 ## Purchased subassemblies in a structured BOM
 
 <!-- [bbl-patch] -->
