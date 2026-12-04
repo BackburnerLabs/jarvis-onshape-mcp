@@ -305,7 +305,8 @@ async def update_feature_params_and_check(
     workspace_id: str,
     element_id: str,
     feature_id: str,
-    updates: List[Dict[str, Any]],
+    updates: Optional[List[Dict[str, Any]]],
+    name: Optional[str] = None,  # [bbl-patch] rename the feature in the tree
 ) -> FeatureApplyResult:
     """Patch a specific feature's parameters and report the real Onshape status.
 
@@ -327,6 +328,8 @@ async def update_feature_params_and_check(
             `expression` (e.g. `"15 mm"`, `"90 deg"`) and the helper clears the
             stale numeric `value` so Onshape re-evaluates. For booleans / enums
             (BTMParameterBoolean-144 / BTMParameterEnum-145) just set `value`.
+            May be empty when only `name` is given.
+        name: Optional new feature name shown in the feature tree.
 
     Returns:
         FeatureApplyResult with the post-update featureStatus. ok=False if the
@@ -339,8 +342,12 @@ async def update_feature_params_and_check(
     """
     if not feature_id:
         raise ValueError("feature_id is required")
-    if not updates:
-        raise ValueError("updates must be a non-empty list")
+    # [bbl-patch] a rename alone is a valid update
+    updates = updates or []
+    if name is not None and not str(name).strip():
+        raise ValueError("name must be a non-empty string")
+    if not updates and name is None:
+        raise ValueError("pass a non-empty `updates` list, a new `name`, or both")
 
     base = (
         f"/api/v9/partstudios/d/{document_id}/w/{workspace_id}/e/{element_id}/features"
@@ -396,6 +403,9 @@ async def update_feature_params_and_check(
             f"parameterId(s) not found on feature: {missing!r}. "
             f"Feature has parameters: {existing}"
         )
+
+    if name is not None:  # [bbl-patch]
+        target["name"] = str(name).strip()
 
     return await apply_feature_and_check(
         client,

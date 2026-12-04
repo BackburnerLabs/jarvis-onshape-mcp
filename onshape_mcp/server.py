@@ -582,7 +582,9 @@ async def list_tools() -> list[Tool]:
                 "params, set `expression` (\"15 mm\", \"0.5 in\", \"90 deg\"). "
                 "For boolean/enum params, set `value`. Returns the standard "
                 "{ok, status, feature_id, ...} contract so you can tell if the "
-                "patched feature still regenerates."
+                "patched feature still regenerates. Pass `name` to rename the "
+                "feature in the tree (with or without `updates`). Queries "
+                "(sketch plane, entities, scope) can't be changed here."
             ),
             inputSchema={
                 "type": "object",
@@ -603,10 +605,14 @@ async def list_tools() -> list[Tool]:
                             },
                             "required": ["parameterId"],
                         },
-                        "minItems": 1,
+                    },
+                    # [bbl-patch] rename without a parameter change
+                    "name": {
+                        "type": "string",
+                        "description": "New feature name shown in the feature tree. Optional; may be the only change.",
                     },
                 },
-                "required": ["documentId", "workspaceId", "elementId", "featureId", "updates"],
+                "required": ["documentId", "workspaceId", "elementId", "featureId"],
             },
         ),
         Tool(
@@ -3633,7 +3639,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 arguments["workspaceId"],
                 arguments["elementId"],
                 arguments["featureId"],
-                arguments["updates"],
+                arguments.get("updates") or [],
+                name=arguments.get("name"),  # [bbl-patch]
             )
             return [TextContent(type="text", text=_feature_apply_json(result, tool_name=name))]
         except httpx.HTTPStatusError as e:

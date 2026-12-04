@@ -277,3 +277,51 @@ async def test_update_reports_post_error_status(onshape_client):
     assert result.ok is False
     assert result.status == "ERROR"
     assert "positive" in (result.error_message or "")
+
+
+# [bbl-patch] update_feature can rename a feature.
+@pytest.mark.asyncio
+async def test_update_rename_only(onshape_client):
+    """A name with no parameter patches re-POSTs the feature under the new name."""
+    onshape_client.get = AsyncMock(return_value={"features": [_extrude_feature()]})
+    onshape_client.post = AsyncMock(
+        return_value={
+            "feature": {"featureId": "fId", "name": "Base plate"},
+            "featureState": {"featureStatus": "OK"},
+        }
+    )
+
+    result = await update_feature_params_and_check(
+        onshape_client, "d", "w", "e", "fId", [], name="  Base plate ",
+    )
+    assert result.ok is True
+    sent = onshape_client.post.await_args[1]["data"]["feature"]
+    assert sent["name"] == "Base plate"
+    depth = next(p for p in sent["parameters"] if p["parameterId"] == "depth")
+    assert depth["expression"] == "10 mm"  # parameters untouched
+
+
+@pytest.mark.asyncio
+async def test_update_rename_with_params(onshape_client):
+    onshape_client.get = AsyncMock(return_value={"features": [_extrude_feature()]})
+    onshape_client.post = AsyncMock(
+        return_value={"feature": {"featureId": "fId"}, "featureState": {"featureStatus": "OK"}}
+    )
+
+    await update_feature_params_and_check(
+        onshape_client, "d", "w", "e", "fId",
+        [{"parameterId": "depth", "expression": "15 mm"}], name="Plate 15mm",
+    )
+    sent = onshape_client.post.await_args[1]["data"]["feature"]
+    assert sent["name"] == "Plate 15mm"
+    assert sent["parameters"][0]["expression"] == "15 mm"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("updates,name", [([], None), (None, None), ([], "   ")])
+async def test_update_needs_params_or_name(onshape_client, updates, name):
+    onshape_client.get = AsyncMock(return_value={"features": [_extrude_feature()]})
+    with pytest.raises(ValueError):
+        await update_feature_params_and_check(
+            onshape_client, "d", "w", "e", "fId", updates, name=name,
+        )

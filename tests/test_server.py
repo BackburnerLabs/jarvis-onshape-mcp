@@ -2114,6 +2114,18 @@ class TestUpdateFeature:
         assert pos[4] == "fId"  # feature_id
         assert pos[5] == [{"parameterId": "depth", "expression": "15 mm"}]
 
+    # [bbl-patch] rename-only call: no updates, name passed through.
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.server.update_feature_params_and_check")
+    async def test_update_feature_rename_only(self, mock_update):
+        mock_update.return_value = _mock_apply_result(feature_id="fId")
+        await call_tool("update_feature", {
+            "documentId": "d", "workspaceId": "w", "elementId": "e",
+            "featureId": "fId", "name": "Datum plane",
+        })
+        assert mock_update.await_args[0][5] == []
+        assert mock_update.await_args[1]["name"] == "Datum plane"
+
     @pytest.mark.asyncio
     @patch("onshape_mcp.server.update_feature_params_and_check")
     async def test_update_feature_onshape_error(self, mock_update):
