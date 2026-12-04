@@ -554,6 +554,11 @@ async def list_tools() -> list[Tool]:
                         "description": "Type of element containing the feature",
                         "default": "PARTSTUDIO",
                     },
+                    # [bbl-patch] expose the existing instance-delete path
+                    "deleteInstance": {
+                        "type": "boolean",
+                        "description": "ASSEMBLY only: featureId is a top-level instance id; delete that instance.",
+                    },
                 },
                 "required": ["documentId", "workspaceId", "elementId", "featureId"],
             },
@@ -851,16 +856,32 @@ async def list_tools() -> list[Tool]:
                 "in the same workspace (so callers don't accidentally target "
                 "the empty default 'Part Studio 1' that most fresh Onshape "
                 "documents ship with). Prefer this tool's returned elementId "
-                "over re-enumerating via find_part_studios."
+                "over re-enumerating via find_part_studios. "
+                # [bbl-patch] copy mode
+                "Pass `copyFrom` instead of `name` to copy an existing Part Studio "
+                "(or other tab) from another document, native features intact; the "
+                "copy keeps the source tab's name."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
-                    "name": {"type": "string", "description": "Name for the new Part Studio"},
+                    "name": {"type": "string", "description": "Name for the new Part Studio (not used with copyFrom)"},
+                    # [bbl-patch] Copy a tab from another document.
+                    "copyFrom": {
+                        "type": "object",
+                        "description": "Source tab to copy: documentId + elementId + workspaceId or versionId.",
+                        "properties": {
+                            "documentId": {"type": "string"},
+                            "elementId": {"type": "string"},
+                            "workspaceId": {"type": "string"},
+                            "versionId": {"type": "string"},
+                        },
+                        "required": ["documentId", "elementId"],
+                    },
                 },
-                "required": ["documentId", "workspaceId", "name"],
+                "required": ["documentId", "workspaceId"],
             },
         ),
         # [bbl-patch] Native drawing creation and independent view readback.
@@ -4339,7 +4360,48 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 "tool": name,
             }, indent=2))]
 
+    elif name == "create_part_studio" and arguments.get("copyFrom"):
+        # [bbl-patch] Copy a tab from another document.
+        src = arguments["copyFrom"]
+        try:
+            result = await document_manager.copy_element(
+                arguments["documentId"], arguments["workspaceId"],
+                source_document_id=src["documentId"],
+                source_element_id=src["elementId"],
+                source_workspace_id=src.get("workspaceId"),
+                source_version_id=src.get("versionId"),
+            )
+            new_id = result.get("id") or result.get("newElementId") or ""
+            payload = {
+                "ok": bool(new_id),
+                "status": "OK" if new_id else "EXCEPTION",
+                "element_id": new_id,
+                "element_name": result.get("name", ""),
+                "copied_from": src["elementId"],
+                "tool": name,
+            }
+            if not new_id:
+                payload["error_message"] = f"No new element id in response: {json.dumps(result)[:500]}"
+            return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+        except httpx.HTTPStatusError as e:
+            return [TextContent(type="text", text=json.dumps({
+                "ok": False, "status": "EXCEPTION", "element_id": "",
+                "error_message": f"HTTP {e.response.status_code}: {e.response.text[:500]}",
+                "tool": name,
+            }, indent=2))]
+        except Exception as e:
+            logger.exception("Unexpected error copying element")
+            return [TextContent(type="text", text=json.dumps({
+                "ok": False, "status": "EXCEPTION", "element_id": "",
+                "error_message": str(e), "tool": name,
+            }, indent=2))]
+
     elif name == "create_part_studio":
+        if not arguments.get("name"):
+            return [TextContent(type="text", text=json.dumps({
+                "ok": False, "status": "EXCEPTION", "element_id": "",
+                "error_message": "name is required (or pass copyFrom)", "tool": name,
+            }, indent=2))]
         try:
             result = await partstudio_manager.create_part_studio(
                 document_id=arguments["documentId"],

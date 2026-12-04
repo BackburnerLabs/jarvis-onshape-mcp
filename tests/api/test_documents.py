@@ -518,3 +518,25 @@ class TestDocumentManager:
         with pytest.raises(Exception) as exc_info:
             await document_manager.delete_document("doc_abc")
         assert "Forbidden" in str(exc_info.value)
+
+    # [bbl-patch] copy_element
+    @pytest.mark.asyncio
+    async def test_copy_element_from_workspace(self, document_manager, onshape_client):
+        onshape_client.post = AsyncMock(return_value={"id": "e_new", "name": "Src"})
+        result = await document_manager.copy_element(
+            "d_dst", "w_dst", source_document_id="d_src",
+            source_element_id="e_src", source_workspace_id="w_src",
+        )
+        assert result["id"] == "e_new"
+        path = onshape_client.post.await_args[0][0]
+        assert path == "/api/v10/elements/copyelement/d_dst/workspace/w_dst"
+        data = onshape_client.post.await_args.kwargs["data"]
+        assert data == {"documentIdSource": "d_src", "elementIdSource": "e_src",
+                        "workspaceIdSource": "w_src"}
+
+    @pytest.mark.asyncio
+    async def test_copy_element_needs_source_context(self, document_manager):
+        with pytest.raises(ValueError):
+            await document_manager.copy_element(
+                "d_dst", "w_dst", source_document_id="d_src", source_element_id="e_src",
+            )

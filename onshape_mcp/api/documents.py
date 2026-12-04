@@ -311,6 +311,37 @@ class DocumentManager:
             thumbnail=thumbnail_url,
         )
 
+    # [bbl-patch] Copy a tab (Part Studio, etc.) from another document into
+    # this workspace, keeping its native feature list.
+    async def copy_element(
+        self,
+        document_id: str,
+        workspace_id: str,
+        source_document_id: str,
+        source_element_id: str,
+        source_workspace_id: Optional[str] = None,
+        source_version_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Copy an element into document_id/workspace_id.
+
+        Give the source as a workspace or a version. Returns the raw
+        BTCopyElementInfo response (holds the new element id).
+        """
+        if not (source_workspace_id or source_version_id):
+            raise ValueError("copy_element needs a source workspaceId or versionId")
+        data: Dict[str, Any] = {
+            "documentIdSource": source_document_id,
+            "elementIdSource": source_element_id,
+        }
+        if source_version_id:
+            data["versionIdSource"] = source_version_id
+        else:
+            data["workspaceIdSource"] = source_workspace_id
+        return await self.client.post(
+            f"/api/v10/elements/copyelement/{document_id}/workspace/{workspace_id}",
+            data=data,
+        )
+
     async def delete_document(self, document_id: str) -> Dict[str, Any]:
         """Delete (trash) a document.
 
