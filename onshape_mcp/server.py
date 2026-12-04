@@ -70,7 +70,10 @@ from .analysis.positioning import get_assembly_positions, set_absolute_position,
 from .analysis.occurrences import flatten_occurrences, format_compact, format_grouped, group_by_part
 from .builders.assembly_feature import build_assembly_feature, build_assembly_group
 from .analysis.instance_array import placement_matrix, resolve_placements
-from .analysis.mate_in_place import connector_offset, connector_payload, mate_payload, world_transforms
+from .analysis.mate_in_place import (  # [bbl-patch] nested parts + compound rotations
+    choose_frame, connector_offset, connector_payload, mate_payload, occurrence_transforms,
+    resolve_occurrence,
+)
 from .analysis.default_names import DEFINITION_PARAMS, DefaultNamer  # [bbl-patch]
 from .api.metadata import PartMetadataManager
 
@@ -2215,17 +2218,20 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="fasten_in_place",
             description=(
-                "Mate top-level assembly instances exactly where they already sit -- nothing moves. "
+                "Mate assembly instances exactly where they already sit -- nothing moves. "
                 "Use after placing parts with add_assembly_instances / transform_instance. Each "
                 "instance gets a mate connector on its part origin, shifted onto a shared world "
-                "`point` (default world origin) with its Z along world `axis` (default Z); connectors "
-                "are reused per (instance, point, axis). Mate `type` FASTENED (default), "
+                "`point` (default world origin) with its Z along world `axis` (default Z; either sense "
+                "when an instance's rotation needs it -- then `flipped` is true and the limits are "
+                "converted for you); connectors are reused per (part, point, frame). `first`/`second` "
+                "take a top-level instance id or an occurrence path [subInstId, partInstId, ...]; a "
+                "subassembly id uses its first part. Mate `type` FASTENED (default), "
                 "SLIDER, CYLINDRICAL or REVOLUTE; `axis` is the motion axis. Onshape snaps a new "
                 "mate's connectors together, so every mate reads 0 in the current pose. `limits` "
                 "[min,max] (mm; deg for REVOLUTE); `datumOffset` says what the current pose is "
                 "called in those limits (limits are shifted by -datumOffset). Fix one instance "
                 "first, or the solver may move the grounded-looking side instead. "
-                "Instances needing a compound rotation are rejected. Do not mate two members of the "
+                "Compound rotations are handled by picking a shared connector frame. Do not mate two members of the "
                 "same Group. Returns one {ok,status,feature_id} per mate."
             ),
             inputSchema={
@@ -2240,8 +2246,9 @@ async def list_tools() -> list[Tool]:
                         "items": {
                             "type": "object",
                             "properties": {
-                                "first": {"type": "string", "description": "Instance id (the moving side for SLIDER/REVOLUTE)"},
-                                "second": {"type": "string", "description": "Instance id"},
+                                # [bbl-patch] string id or occurrence path
+                                "first": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Instance id or occurrence path (the moving side for SLIDER/REVOLUTE)"},
+                                "second": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Instance id or occurrence path"},
                                 "name": {"type": "string"},
                                 "type": {"type": "string", "enum": ["FASTENED", "SLIDER", "CYLINDRICAL", "REVOLUTE"]},
                                 "axis": {"type": "string", "enum": ["X", "Y", "Z"]},
@@ -5610,25 +5617,25 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             definition = await assembly_manager.get_assembly_definition(
                 doc_id, ws_id, asm_eid, params=DEFINITION_PARAMS,  # [bbl-patch] names for numbering
             )
-            frames = world_transforms(definition)
+            # [bbl-patch] every occurrence depth, so parts inside subassemblies can be mated.
+            frames = occurrence_transforms(definition)
             namer = DefaultNamer.from_definition(definition)  # [bbl-patch]
             connectors: dict = {}
             results = []
 
-            async def _connector(inst: str, point, axis: str, along: float) -> str:
-                key = (inst, tuple(point), axis, along)
+            async def _connector(path: tuple, point, frame) -> str:
+                # Reused per (part occurrence, point, shared frame).
+                key = (path, tuple(point), tuple(round(v, 6) for row in frame for v in row))
                 if key in connectors:
                     return connectors[key]
-                if inst not in frames:
-                    raise ValueError(f"instance {inst!r} is not a top-level part instance")
-                rot, trans = frames[inst]
-                local, rotation = connector_offset(rot, trans, point, axis, along)
+                rot, trans = frames[path]
+                local, rotation = connector_offset(rot, trans, point, frame=frame)
                 res = await apply_assembly_feature_and_check(
                     client, doc_id, ws_id, asm_eid,
-                    connector_payload(inst, namer.connector(), local, rotation),  # [bbl-patch]
+                    connector_payload(list(path), namer.connector(), local, rotation),  # [bbl-patch]
                 )
                 if not res.ok:
-                    raise RuntimeError(f"connector on {inst} failed: {res.status} {res.error_message}")
+                    raise RuntimeError(f"connector on {list(path)} failed: {res.status} {res.error_message}")
                 connectors[key] = res.feature_id
                 return res.feature_id
 
@@ -5646,14 +5653,27 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 if limits is not None and datum:
                     limits = [float(limits[0]) - datum, float(limits[1]) - datum]
                 try:
-                    mc1 = await _connector(m["first"], point, axis, 0.0)
-                    mc2 = await _connector(m["second"], point, axis, 0.0)
+                    # [bbl-patch] resolve both sides and pick the frame before creating
+                    # anything, so a bad pair leaves no orphan connector.
+                    p1 = resolve_occurrence(definition, m["first"])
+                    p2 = resolve_occurrence(definition, m["second"])
+                    frame, flipped = choose_frame(
+                        [frames[p1][0], frames[p2][0]], axis, any_axis=(mtype == "FASTENED"),
+                    )
+                    if flipped and limits is not None:
+                        # Connector Z runs along -axis, so positive travel does too.
+                        limits = [-float(limits[1]), -float(limits[0])]
+                    mc1 = await _connector(p1, point, frame)
+                    mc2 = await _connector(p2, point, frame)
                     res = await apply_assembly_feature_and_check(
                         client, doc_id, ws_id, asm_eid,
                         mate_payload(mname, mtype, mc1, mc2, limits),
                     )
-                    results.append({"name": mname, "ok": res.ok, "status": res.status,
-                                    "feature_id": res.feature_id, "error_message": res.error_message})
+                    entry = {"name": mname, "ok": res.ok, "status": res.status,
+                             "feature_id": res.feature_id, "error_message": res.error_message}
+                    if mtype != "FASTENED":
+                        entry["flipped"] = flipped  # true: mate's +Z is world -axis
+                    results.append(entry)
                 except Exception as e:  # keep going; report per mate
                     results.append({"name": mname, "ok": False, "status": "EXCEPTION",
                                     "feature_id": "", "error_message": str(e)})
@@ -5714,12 +5734,26 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             new_ids = [i.get("id") for i in after.get("rootAssembly", {}).get("instances", [])
                        if i.get("id") not in before_ids]
             positioned = []
+            unplaced = []  # [bbl-patch]
             for inst_id, matrix in zip(new_ids, matrices):
-                await assembly_manager.transform_occurrences(
-                    doc_id, ws_id, asm_eid,
-                    [{"path": [inst_id], "transform": matrix}], is_relative=False,
-                )
-                positioned.append(inst_id)
+                # [bbl-patch] A new instance sits at the identity, so a relative move
+                # equals the absolute one. Absolute moves of a just-inserted
+                # subassembly returned HTTP 500 twice (2026-12-04) while the relative
+                # move transform_instance makes worked; retry once on a 5xx.
+                for attempt in range(2):
+                    try:
+                        await assembly_manager.transform_occurrences(
+                            doc_id, ws_id, asm_eid,
+                            [{"path": [inst_id], "transform": matrix}], is_relative=True,
+                        )
+                        positioned.append(inst_id)
+                        break
+                    except httpx.HTTPStatusError as e:
+                        if e.response.status_code < 500 or attempt == 1:
+                            unplaced.append({"instance_id": inst_id,
+                                             "error": f"HTTP {e.response.status_code}"})
+                            break
+                        await asyncio.sleep(1.0)
             ok = len(positioned) == len(placements)
             payload = {
                 "ok": ok,
@@ -5728,9 +5762,12 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 "instance_ids": positioned,
                 "error_message": None if ok else (
                     f"Inserted {len(new_ids)} new instance(s) for {len(placements)} placement(s); "
-                    "check get_assembly compact:true"),
+                    f"{len(unplaced)} left at the origin. Move them with transform_instance "
+                    "or check get_assembly compact:true"),
                 "tool": name,
             }
+            if unplaced:
+                payload["unplaced"] = unplaced  # [bbl-patch] inserted but not moved
             return [TextContent(type="text", text=json.dumps(payload, indent=1))]
         except httpx.HTTPStatusError as e:
             return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]

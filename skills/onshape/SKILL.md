@@ -325,10 +325,13 @@ Learned the hard way on a 160-instance machine assembly (2026-12). Read before m
 **World poses:** `get_assembly(compact:true)` or `groupByPart:true` gives origins and rotations at every depth, including parts inside subassemblies. `get_assembly_positions` and `check_assembly_interference` only see top-level parts, so they miss anything inside a subassembly.
 
 ### Compound rotations and nested parts
-`fasten_in_place` handles single-axis rotations and top-level instances only. For anything else, build both connectors with `create_assembly_feature` (`BTMMateConnector-66`), then the mate (`BTMMate-64`):
-- A part inside a subassembly: `{"occurrence": [subInstId, partOccId], "deterministicIds": [], "inference": "PART_ORIGIN"}`. This works.
-- A connector takes one rotation axis. For a part rotated by R, pick a shared world frame F where both F and Rᵀ·F are single-axis. Example: R = Rz180·Ry-90 gives F = Rz180, so ABOUT_Z 180 goes on the unrotated part and ABOUT_Y 90 on the rotated one. Translation = Rᵀ(P − t) in mm, for shared point P and instance origin t.
-- Check that nothing moved (`get_assembly compact`) after each connector pair and mate.
+<!-- [bbl-patch] -->
+`fasten_in_place` handles both:
+- **Nested parts:** `first`/`second` take a top-level instance id or an occurrence path `[subInstId, partInstId, ...]`. A subassembly id is mated through its first (shallowest) part, because a PART_ORIGIN connector needs a part.
+- **Compound rotations:** a connector takes one rotation axis, so the tool picks a shared world frame W where Rᵀ·W is single-axis for both instances. For a slider or revolute, W's Z lies along `axis`, preferably in the + sense. When only −axis works, the result says `flipped: true`, positive travel runs along world −axis, and the tool has already negated and swapped your `limits`.
+- Check that nothing moved (`get_assembly compact`) after mating.
+
+If it reports that no shared frame exists, build both connectors with `create_assembly_feature` (`BTMMateConnector-66`), then the mate (`BTMMate-64`). Use `{"occurrence": [...path], "deterministicIds": [], "inference": "PART_ORIGIN"}`, a single-axis rotation, and translation Rᵀ(P − t) in mm for shared point P and instance origin t.
 
 ### The assembly origin
 Copied from a UI-built origin mate. Pass `{"origin": true}` as an occurrence query; the builder emits:
@@ -347,7 +350,7 @@ Copied from a UI-built origin mate. Pass `{"origin": true}` as an occurrence que
 ### API limits and other traps
 - `update_feature` is Part Studio only. To change an assembly mate, run `delete_feature(elementType: "ASSEMBLY")` and recreate it. Without `elementType` the delete goes to the Part Studio endpoint and returns 400.
 - Making a subassembly flexible is UI-only (right-click the instance, then **Make flexible**).
-- Inserting a subassembly: `add_assembly_instance`, then `transform_instance`. Rotations compose as Rz·Ry·Rx and are applied relative to the current pose.
+- Inserting a subassembly: `add_assembly_instances` with `isAssembly` places it (single-axis rotation). For a compound rotation insert at the origin, then `transform_instance`: rotations compose as Rz·Ry·Rx and are applied relative to the current pose. Instances it could not move are listed under `unplaced`.
 - `add_assembly_instances` diffs the instance list before and after, so never run it in parallel with other inserts.
 - An ADD extrude merges into any body it touches. To keep a new body separate, set `defaultScope: false` and give it an explicit `booleanScope`.
 

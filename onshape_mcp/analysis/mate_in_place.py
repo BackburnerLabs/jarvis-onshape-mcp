@@ -74,11 +74,114 @@ def single_axis_rotation(m: Mat3) -> Optional[Tuple[str, float]]:
                      "fasten it with face connectors instead")
 
 
+def occurrence_transforms(definition: Dict[str, Any]) -> Dict[Tuple[str, ...], Tuple[Mat3, Vec3]]:
+    """Occurrence path (any depth) -> world (rotation 3x3, translation in mm). [bbl-patch]
+
+    Onshape's occurrence transforms are relative to the root assembly, also
+    for parts inside subassemblies.
+    """
+    out: Dict[Tuple[str, ...], Tuple[Mat3, Vec3]] = {}
+    for occ in definition.get("rootAssembly", {}).get("occurrences", []):
+        path = tuple(occ.get("path") or [])
+        m = occ.get("transform")
+        if not path or not m or len(m) != 16:
+            continue
+        rot = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]]
+        out[path] = (rot, [m[3] * 1000.0, m[7] * 1000.0, m[11] * 1000.0])
+    return out
+
+
+def _part_instance_ids(definition: Dict[str, Any]) -> set:
+    ids = set()
+    groups = [definition.get("rootAssembly", {})] + list(definition.get("subAssemblies", []) or [])
+    for g in groups:
+        for inst in g.get("instances", []) or []:
+            if inst.get("type") == "Part":
+                ids.add(inst.get("id"))
+    return ids
+
+
+def resolve_occurrence(definition: Dict[str, Any], ref: Any) -> Tuple[str, ...]:
+    """Path of the part occurrence a fasten_in_place `first`/`second` refers to. [bbl-patch]
+
+    `ref` is a top-level instance id or a path (list of instance ids). A
+    subassembly resolves to its first part occurrence (shallowest first): a
+    PART_ORIGIN connector needs a part, and one on a subassembly instance
+    leaves an ERROR mate behind.
+    """
+    path = (ref,) if isinstance(ref, str) else tuple(ref)
+    occs = occurrence_transforms(definition)
+    parts = _part_instance_ids(definition)
+    if path in occs and path[-1] in parts:
+        return path
+    below = [p for p in occs if len(p) > len(path) and p[:len(path)] == path and p[-1] in parts]
+    if not below:
+        raise ValueError(f"no part occurrence found at or under {list(path)!r}")
+    return min(below, key=len)  # min keeps definition order among equal depths
+
+
+def _rz(deg: float) -> Mat3:
+    c, s = round(math.cos(math.radians(deg)), 12), round(math.sin(math.radians(deg)), 12)
+    return [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+
+
+_RY180: Mat3 = [[-1, 0, 0], [0, 1, 0], [0, 0, -1]]
+
+
+def _axis_aligned_frames() -> List[Mat3]:
+    """The 24 rotations that map world axes onto world axes."""
+    out: List[Mat3] = []
+    for base in AXIS_FRAMES.values():
+        for flip in (None, _RY180):
+            b = _mm(base, flip) if flip else base
+            for k in range(4):
+                out.append(_mm(b, _rz(90 * k)))
+    return out
+
+
+def _is_single_axis(m: Mat3) -> bool:
+    try:
+        single_axis_rotation(m)
+        return True
+    except ValueError:
+        return False
+
+
+def choose_frame(rots: Sequence[Mat3], axis: str = "Z",
+                 any_axis: bool = False) -> Tuple[Mat3, bool]:
+    """World frame W shared by a mate's connectors, and whether its Z is -axis. [bbl-patch]
+
+    A connector takes one rotation axis, so Rᵀ·W must be a single-axis rotation
+    for every instance rotation R. W's Z must lie along `axis` (either sense)
+    unless `any_axis` (fastened mates). The world-aligned frame comes first, so
+    instances that worked before keep the same connectors; frames with Z along
+    +axis are preferred to -axis.
+    """
+    base = AXIS_FRAMES[axis]
+    target = [base[0][2], base[1][2], base[2][2]]
+    pool = _axis_aligned_frames()
+    cands: List[Mat3] = [base] + pool + [_mm(r, g) for r in rots for g in pool]
+    ranked: List[Tuple[int, Mat3]] = []
+    for w in cands:
+        dot = sum(w[i][2] * target[i] for i in range(3))
+        if not any_axis and abs(abs(dot) - 1.0) > _TOL:
+            continue
+        ranked.append((0 if any_axis or dot > 0 else 1, w))
+    ranked.sort(key=lambda t: t[0])  # stable: keeps candidate order within a rank
+    for rank, w in ranked:
+        if all(_is_single_axis(_mm(_t(r), w)) for r in rots):
+            return w, rank == 1
+    raise ValueError("no shared connector frame puts both instances on a single-axis "
+                     "rotation; build the connectors with create_assembly_feature")
+
+
 def connector_offset(rot: Mat3, trans_mm: Vec3, point_mm: Sequence[float], axis: str = "Z",
-                     along_mm: float = 0.0) -> Tuple[Vec3, Optional[Tuple[str, float]]]:
+                     along_mm: float = 0.0,
+                     frame: Optional[Mat3] = None) -> Tuple[Vec3, Optional[Tuple[str, float]]]:
     """Part-frame translation (mm) and rotation that put a PART_ORIGIN connector
-    at world `point + along*axis` with its Z along world `axis`."""
-    frame = AXIS_FRAMES[axis]
+    at world `point + along*axis` with its Z along world `axis`, or with world
+    orientation `frame` when given ([bbl-patch], from choose_frame)."""
+    frame = frame if frame is not None else AXIS_FRAMES[axis]
     z = [frame[0][2], frame[1][2], frame[2][2]]
     target = [point_mm[i] + along_mm * z[i] for i in range(3)]
     rt = _t(rot)
@@ -86,12 +189,14 @@ def connector_offset(rot: Mat3, trans_mm: Vec3, point_mm: Sequence[float], axis:
     return [round(v, 6) for v in local], single_axis_rotation(_mm(rt, frame))
 
 
-def connector_payload(instance_id: str, name: str, local_mm: Vec3,
+def connector_payload(instance_id: Any, name: str, local_mm: Vec3,
                       rotation: Optional[Tuple[str, float]]) -> Dict[str, Any]:
+    # [bbl-patch] instance_id may be an occurrence path (list) for nested parts.
+    occurrence = [instance_id] if isinstance(instance_id, str) else list(instance_id)
     params: List[Dict[str, Any]] = [
         {"id": "originType", "type": "enum", "enumName": "Origin type", "value": "ON_ENTITY"},
         {"id": "originQuery", "type": "occurrenceQuery",
-         "queries": [{"occurrence": [instance_id], "deterministicIds": [], "inference": "PART_ORIGIN"}]},
+         "queries": [{"occurrence": occurrence, "deterministicIds": [], "inference": "PART_ORIGIN"}]},
     ]
     if rotation or any(abs(v) > 1e-9 for v in local_mm):
         params += [
