@@ -73,11 +73,17 @@ class PartMetadataManager:
         return await self.client.get(self._path(did, wid, eid, pid))
 
     async def set(
-        self, did: str, wid: str, eid: str, pid: Optional[str], values: Dict[str, Any]
+        self, did: str, wid: str, eid: str, pid: Optional[str], values: Dict[str, Any],
+        require_assembly: bool = True,
     ) -> Dict[str, Any]:
-        """Set properties by display name or alias. Returns {set, unknown}."""
+        """Set properties by display name or alias. Returns {set, unknown}.
+
+        With pid None the element's own metadata is edited. [bbl-patch]
+        require_assembly=False allows any element type (Part Studio, drawing,
+        ...); its "Name" property is the element's tab name.
+        """
         current = await self.get(did, wid, eid, pid)
-        if pid is None and current.get("mimeType") != "onshape/assembly":
+        if pid is None and require_assembly and current.get("mimeType") != "onshape/assembly":
             raise ValueError("assemblyProperties requires an assembly element")
         by_name = {
             str(p.get("name", "")).lower(): p

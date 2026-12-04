@@ -34,6 +34,25 @@ async def test_set_maps_aliases_and_encodes_part_id(onshape_client):
 
 
 @pytest.mark.asyncio
+async def test_element_rename_any_type(onshape_client):
+    """[bbl-patch] Element-level Name on a Part Studio renames its tab."""
+    onshape_client.get = AsyncMock(return_value={**CURRENT, "mimeType": "onshape/partstudio"})
+    onshape_client.post = AsyncMock(return_value={})
+    mgr = PartMetadataManager(onshape_client)
+
+    with pytest.raises(ValueError):
+        await mgr.set("d", "w", "e", None, {"name": "Renamed"})
+    onshape_client.post.assert_not_called()
+
+    out = await mgr.set("d", "w", "e", None, {"name": "Renamed"}, require_assembly=False)
+    assert onshape_client.post.call_args[0][0] == "/api/v6/metadata/d/d/w/w/e/e"
+    assert onshape_client.post.call_args[1]["data"] == {
+        "properties": [{"propertyId": "pid-name", "value": "Renamed"}]
+    }
+    assert out == {"elementId": "e", "set": {"Name": "Renamed"}, "unknown": []}
+
+
+@pytest.mark.asyncio
 async def test_set_with_nothing_valid_does_not_post(onshape_client):
     onshape_client.get = AsyncMock(return_value=CURRENT)
     onshape_client.post = AsyncMock(return_value={})

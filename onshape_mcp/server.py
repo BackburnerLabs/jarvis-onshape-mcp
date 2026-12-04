@@ -156,7 +156,7 @@ list_entities, or from create_offset_plane).
 - check_assembly_interference
 
 ### Part properties
-- set_part_properties — metadata for parts or assemblies (name, part number, description, Title 1, …). Follow the project's own instructions for property naming conventions.
+- set_part_properties — metadata for parts or assemblies (name, part number, description, Title 1, …); `elementProperties: {name}` renames any element tab. Follow the project's own instructions for property naming conventions.
 - While working on a drawing, after changing its source model or properties, call get_drawing_views with refresh=true on that drawing before continuing.
 - export_assembly / export_part_studio (STL / STEP / GLTF / …)
 
@@ -2212,7 +2212,9 @@ async def list_tools() -> list[Tool]:
             name="set_part_properties",
             description=(
                 "Set properties on parts or an assembly. For an assembly, supply assemblyProperties "
-                "as a map of property names to values. For parts, `parts` is a list "
+                "as a map of property names to values. To set properties of the element itself "
+                "(any type: Part Studio, assembly, drawing), supply elementProperties; "
+                "`{\"name\": \"...\"}` renames the element's tab. For parts, `parts` is a list "
                 "of {partId, properties:{name?, partNumber?, description?, vendor?, <any "
                 "property display name>: value}}. Unknown or read-only properties are reported, "
                 "not fatal. Material is not settable here (use FeatureScript setProperty)."
@@ -2225,6 +2227,12 @@ async def list_tools() -> list[Tool]:
                     "elementId": {"type": "string", "description": "Part Studio or assembly element ID"},
                     # [bbl-patch] Alternative to the existing part batch.
                     "assemblyProperties": {"type": "object", "minProperties": 1},
+                    # [bbl-patch] Element-level properties for any element type (tab rename).
+                    "elementProperties": {
+                        "type": "object",
+                        "minProperties": 1,
+                        "description": "Properties of the element itself, e.g. {\"name\": \"New tab name\"}.",
+                    },
                     "parts": {
                         "type": "array",
                         "items": {
@@ -2238,7 +2246,11 @@ async def list_tools() -> list[Tool]:
                     },
                 },
                 "required": ["documentId", "workspaceId", "elementId"],
-                "oneOf": [{"required": ["parts"]}, {"required": ["assemblyProperties"]}],
+                "oneOf": [
+                    {"required": ["parts"]},
+                    {"required": ["assemblyProperties"]},
+                    {"required": ["elementProperties"]},
+                ],
             },
         ),
         Tool(
@@ -5590,12 +5602,16 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
     elif name == "set_part_properties":
         # [bbl-patch]
         results = []
-        if "assemblyProperties" in arguments:
+        if "assemblyProperties" in arguments or "elementProperties" in arguments:
             # [bbl-patch] Dispatch element metadata through the same property mapping.
+            # elementProperties works on any element type; assemblyProperties keeps its check.
+            any_element = "elementProperties" in arguments
             try:
                 result = await part_metadata_manager.set(
                     arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
-                    None, arguments["assemblyProperties"],
+                    None,
+                    arguments["elementProperties"] if any_element else arguments["assemblyProperties"],
+                    require_assembly=not any_element,
                 )
                 payload = {"ok": not result["unknown"], "results": [result]}
             except (ValueError, httpx.HTTPError) as exc:
