@@ -1120,6 +1120,47 @@ class TestCreatePartStudioTool:
 class TestAssemblyTools:
     """Test assembly tool handlers (structured-JSON return, mm-default units)."""
 
+    @pytest.fixture(autouse=True)
+    def _stub_default_namer(self, monkeypatch):
+        """[bbl-patch] Mate tools read existing names to number new ones."""
+        from onshape_mcp.analysis.default_names import DefaultNamer
+        monkeypatch.setattr(
+            "onshape_mcp.server._default_namer",
+            AsyncMock(return_value=DefaultNamer(["Slider 1", "Mate connector 4"])),
+        )
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.server.apply_assembly_feature_and_check")
+    async def test_unnamed_mate_gets_onshape_default_names(self, mock_apply):
+        """[bbl-patch] No name: "Slider 2" with connectors "Mate connector 5/6"."""
+        mock_apply.side_effect = [
+            self._mk_result(feature_id="mc1"),
+            self._mk_result(feature_id="mc2"),
+            self._mk_result(feature_id="s1"),
+        ]
+        await call_tool("create_slider_mate", {
+            "documentId": "d", "workspaceId": "w", "elementId": "e",
+            "firstInstanceId": "a", "secondInstanceId": "b",
+            "firstFaceId": "f1", "secondFaceId": "f2",
+        })
+        names = [c.args[4]["feature"]["name"] for c in mock_apply.await_args_list]
+        assert names == ["Mate connector 5", "Mate connector 6", "Slider 2"]
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.server.apply_assembly_feature_and_check")
+    async def test_explicit_mate_name_is_kept(self, mock_apply):
+        mock_apply.side_effect = [
+            self._mk_result(feature_id="mc1"),
+            self._mk_result(feature_id="mc2"),
+            self._mk_result(feature_id="m1"),
+        ]
+        await call_tool("create_fastened_mate", {
+            "documentId": "d", "workspaceId": "w", "elementId": "e",
+            "firstInstanceId": "a", "secondInstanceId": "b",
+            "firstFaceId": "f1", "secondFaceId": "f2", "name": "Bracket to rail",
+        })
+        assert mock_apply.await_args_list[-1].args[4]["feature"]["name"] == "Bracket to rail"
+
     # ---- create_assembly -------------------------------------------------
 
     @pytest.mark.asyncio

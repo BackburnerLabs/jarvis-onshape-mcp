@@ -70,6 +70,7 @@ from .analysis.occurrences import flatten_occurrences, format_compact, format_gr
 from .builders.assembly_feature import build_assembly_feature, build_assembly_group
 from .analysis.instance_array import placement_matrix, resolve_placements
 from .analysis.mate_in_place import connector_offset, connector_payload, mate_payload, world_transforms
+from .analysis.default_names import DEFINITION_PARAMS, DefaultNamer  # [bbl-patch]
 from .api.metadata import PartMetadataManager
 
 # Configure loguru to output to stderr
@@ -980,7 +981,7 @@ async def list_tools() -> list[Tool]:
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
                     "elementId": {"type": "string", "description": "Assembly element ID"},
-                    "name": {"type": "string", "description": "Mate name", "default": "Fastened mate"},
+                    "name": {"type": "string", "description": "Mate name. Omit for Onshape's next default, e.g. 'Fastened 3'. Its connectors are named 'Mate connector N'."},  # [bbl-patch]
                     "firstInstanceId": {"type": "string", "description": "First instance ID"},
                     "secondInstanceId": {"type": "string", "description": "Second instance ID"},
                     "firstFaceId": {"type": "string", "description": "Face deterministic ID on the first instance (from body details)"},
@@ -1004,7 +1005,7 @@ async def list_tools() -> list[Tool]:
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
                     "elementId": {"type": "string", "description": "Assembly element ID"},
-                    "name": {"type": "string", "description": "Mate name", "default": "Revolute mate"},
+                    "name": {"type": "string", "description": "Mate name. Omit for Onshape's next default, e.g. 'Revolute 3'. Its connectors are named 'Mate connector N'."},  # [bbl-patch]
                     "firstInstanceId": {"type": "string", "description": "First instance ID"},
                     "secondInstanceId": {"type": "string", "description": "Second instance ID"},
                     "firstFaceId": {"type": "string", "description": "Face deterministic ID on the first instance"},
@@ -1030,7 +1031,7 @@ async def list_tools() -> list[Tool]:
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
                     "elementId": {"type": "string", "description": "Assembly element ID"},
-                    "name": {"type": "string", "description": "Mate name", "default": "Slider mate"},
+                    "name": {"type": "string", "description": "Mate name. Omit for Onshape's next default, e.g. 'Slider 3'. Its connectors are named 'Mate connector N'."},  # [bbl-patch]
                     "firstInstanceId": {"type": "string", "description": "First instance ID"},
                     "secondInstanceId": {"type": "string", "description": "Second instance ID"},
                     "firstFaceId": {"type": "string", "description": "Face deterministic ID on the first instance"},
@@ -1056,7 +1057,7 @@ async def list_tools() -> list[Tool]:
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
                     "elementId": {"type": "string", "description": "Assembly element ID"},
-                    "name": {"type": "string", "description": "Mate name", "default": "Cylindrical mate"},
+                    "name": {"type": "string", "description": "Mate name. Omit for Onshape's next default, e.g. 'Cylindrical 3'. Its connectors are named 'Mate connector N'."},  # [bbl-patch]
                     "firstInstanceId": {"type": "string", "description": "First instance ID"},
                     "secondInstanceId": {"type": "string", "description": "Second instance ID"},
                     "firstFaceId": {"type": "string", "description": "Face deterministic ID on the first instance"},
@@ -1084,7 +1085,7 @@ async def list_tools() -> list[Tool]:
                     "elementId": {"type": "string", "description": "Assembly element ID"},
                     "instanceId": {"type": "string", "description": "Instance ID to attach the connector to"},
                     "faceId": {"type": "string", "description": "Face deterministic ID (from Part Studio body details)"},
-                    "name": {"type": "string", "description": "Mate connector name", "default": "Mate connector"},
+                    "name": {"type": "string", "description": "Mate connector name. Omit for Onshape's next default, e.g. 'Mate connector 4'."},  # [bbl-patch]
                     "flipPrimary": {"type": "boolean", "description": "Flip the primary (Z) axis direction", "default": False},
                     "secondaryAxisType": {
                         "type": "string",
@@ -3108,6 +3109,14 @@ def _extract_offsets(arguments: dict, prefix: str) -> tuple[float, float, float]
     return (x, y, z)
 
 
+async def _default_namer(document_id: str, workspace_id: str, element_id: str) -> DefaultNamer:
+    """[bbl-patch] Read the assembly's feature names so new ones continue Onshape's numbering."""
+    definition = await assembly_manager.get_assembly_definition(
+        document_id, workspace_id, element_id, params=DEFINITION_PARAMS,
+    )
+    return DefaultNamer.from_definition(definition)
+
+
 async def _create_mate(
     onshape_client,
     document_id: str,
@@ -3123,6 +3132,7 @@ async def _create_mate(
     max_limit: float | None = None,
     first_offset: tuple[float, float, float] | None = None,
     second_offset: tuple[float, float, float] | None = None,
+    namer: "DefaultNamer | None" = None,  # [bbl-patch] Onshape-style connector names
 ) -> FeatureApplyResult:
     """Create a mate between two instances using explicit mate connectors.
 
@@ -3148,7 +3158,7 @@ async def _create_mate(
     """
     # MC1
     mc1 = MateConnectorBuilder(
-        name=f"{mate_name} - MC1",
+        name=namer.connector() if namer else f"{mate_name} - MC1",  # [bbl-patch]
         face_id=first_face_id,
         occurrence_path=[first_instance_id],
     )
@@ -3162,7 +3172,7 @@ async def _create_mate(
 
     # MC2
     mc2 = MateConnectorBuilder(
-        name=f"{mate_name} - MC2",
+        name=namer.connector() if namer else f"{mate_name} - MC2",  # [bbl-patch]
         face_id=second_face_id,
         occurrence_path=[second_instance_id],
     )
@@ -4392,19 +4402,26 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 # [bbl-patch] mate two existing mate connectors (any
                 # assembly feature id, e.g. explicit connectors on nested
                 # occurrences or on the assembly origin).
-                mb = MateBuilder(name=arguments.get("name", "Fastened mate"), mate_type=MateType.FASTENED)
+                mate_name = arguments.get("name") or (await _default_namer(
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                )).mate(MateType.FASTENED)  # [bbl-patch]
+                mb = MateBuilder(name=mate_name, mate_type=MateType.FASTENED)
                 mb.set_first_connector(arguments["firstConnectorId"])
                 mb.set_second_connector(arguments["secondConnectorId"])
                 mate_result = await apply_assembly_feature_and_check(
                     client, arguments["documentId"], arguments["workspaceId"], arguments["elementId"], mb.build(),
                 )
                 return [TextContent(type="text", text=_feature_apply_json(mate_result, tool_name=name))]
+            namer = await _default_namer(
+                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+            )  # [bbl-patch]
             mate_result = await _create_mate(
                 client,
                 arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
                 arguments["firstInstanceId"], arguments["secondInstanceId"],
                 arguments["firstFaceId"], arguments["secondFaceId"],
-                arguments.get("name", "Fastened mate"), MateType.FASTENED,
+                arguments.get("name") or namer.mate(MateType.FASTENED), MateType.FASTENED,
+                namer=namer,
                 first_offset=_extract_offsets(arguments, "first"),
                 second_offset=_extract_offsets(arguments, "second"),
             )
@@ -4417,12 +4434,16 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "create_revolute_mate":
         try:
+            namer = await _default_namer(
+                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+            )  # [bbl-patch]
             mate_result = await _create_mate(
                 client,
                 arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
                 arguments["firstInstanceId"], arguments["secondInstanceId"],
                 arguments["firstFaceId"], arguments["secondFaceId"],
-                arguments.get("name", "Revolute mate"), MateType.REVOLUTE,
+                arguments.get("name") or namer.mate(MateType.REVOLUTE), MateType.REVOLUTE,
+                namer=namer,
                 min_limit=arguments.get("minLimit"), max_limit=arguments.get("maxLimit"),
                 first_offset=_extract_offsets(arguments, "first"),
                 second_offset=_extract_offsets(arguments, "second"),
@@ -4436,12 +4457,16 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "create_slider_mate":
         try:
+            namer = await _default_namer(
+                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+            )  # [bbl-patch]
             mate_result = await _create_mate(
                 client,
                 arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
                 arguments["firstInstanceId"], arguments["secondInstanceId"],
                 arguments["firstFaceId"], arguments["secondFaceId"],
-                arguments.get("name", "Slider mate"), MateType.SLIDER,
+                arguments.get("name") or namer.mate(MateType.SLIDER), MateType.SLIDER,
+                namer=namer,
                 min_limit=arguments.get("minLimit"), max_limit=arguments.get("maxLimit"),
                 first_offset=_extract_offsets(arguments, "first"),
                 second_offset=_extract_offsets(arguments, "second"),
@@ -4455,12 +4480,16 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "create_cylindrical_mate":
         try:
+            namer = await _default_namer(
+                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+            )  # [bbl-patch]
             mate_result = await _create_mate(
                 client,
                 arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
                 arguments["firstInstanceId"], arguments["secondInstanceId"],
                 arguments["firstFaceId"], arguments["secondFaceId"],
-                arguments.get("name", "Cylindrical mate"), MateType.CYLINDRICAL,
+                arguments.get("name") or namer.mate(MateType.CYLINDRICAL), MateType.CYLINDRICAL,
+                namer=namer,
                 min_limit=arguments.get("minLimit"), max_limit=arguments.get("maxLimit"),
                 first_offset=_extract_offsets(arguments, "first"),
                 second_offset=_extract_offsets(arguments, "second"),
@@ -4476,8 +4505,11 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         try:
             if isinstance(arguments.get("occurrencePath"), str):  # [bbl-patch] untyped extra arg
                 arguments["occurrencePath"] = json.loads(arguments["occurrencePath"])
+            mc_name = arguments.get("name") or (await _default_namer(
+                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+            )).connector()  # [bbl-patch]
             mc = MateConnectorBuilder(
-                name=arguments.get("name", "Mate connector"),
+                name=mc_name,
                 face_id=arguments["faceId"],
                 occurrence_path=arguments.get("occurrencePath") or [arguments["instanceId"]],
             )
@@ -5416,8 +5448,11 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         # [bbl-patch] mate instances where they sit: PART_ORIGIN connectors shifted to a shared point.
         doc_id, ws_id, asm_eid = arguments["documentId"], arguments["workspaceId"], arguments["elementId"]
         try:
-            definition = await assembly_manager.get_assembly_definition(doc_id, ws_id, asm_eid)
+            definition = await assembly_manager.get_assembly_definition(
+                doc_id, ws_id, asm_eid, params=DEFINITION_PARAMS,  # [bbl-patch] names for numbering
+            )
             frames = world_transforms(definition)
+            namer = DefaultNamer.from_definition(definition)  # [bbl-patch]
             connectors: dict = {}
             results = []
 
@@ -5431,7 +5466,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 local, rotation = connector_offset(rot, trans, point, axis, along)
                 res = await apply_assembly_feature_and_check(
                     client, doc_id, ws_id, asm_eid,
-                    connector_payload(inst, f"MC {inst[:6]} {axis}{'' if not along else f' {along:+g}'}", local, rotation),
+                    connector_payload(inst, namer.connector(), local, rotation),  # [bbl-patch]
                 )
                 if not res.ok:
                     raise RuntimeError(f"connector on {inst} failed: {res.status} {res.error_message}")
@@ -5443,7 +5478,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 axis = m.get("axis", "Z")
                 point = [float(v) for v in m.get("point", [0, 0, 0])]
                 datum = float(m.get("datumOffset", 0.0))
-                mname = m.get("name") or f"{mtype.title()} {i + 1}"
+                mname = m.get("name") or namer.mate(mtype)  # [bbl-patch] e.g. "Fastened 7"
                 # An API-created mate snaps its two connectors together, so they
                 # must already coincide (the mate reads 0 in the current pose).
                 # datumOffset therefore shifts the limits, not a connector:
@@ -5477,9 +5512,10 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         # [bbl-patch]
         try:
             if name == "create_assembly_group":
-                payload = build_assembly_group(
-                    arguments.get("name", "Group"), [[i] for i in arguments["instanceIds"]]
-                )
+                group_name = arguments.get("name") or (await _default_namer(
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                )).next("Group")  # [bbl-patch]
+                payload = build_assembly_group(group_name, [[i] for i in arguments["instanceIds"]])
             else:
                 payload = build_assembly_feature(
                     arguments["featureType"], arguments["name"], arguments["parameters"],
