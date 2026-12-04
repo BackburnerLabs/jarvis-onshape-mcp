@@ -1998,10 +1998,12 @@ async def list_tools() -> list[Tool]:
                 "Use after placing parts with add_assembly_instances / transform_instance. Each "
                 "instance gets a mate connector on its part origin, shifted onto a shared world "
                 "`point` (default world origin) with its Z along world `axis` (default Z); connectors "
-                "are reused per (instance, point, axis, datumOffset). Mate `type` FASTENED (default), "
-                "SLIDER, CYLINDRICAL or REVOLUTE; `axis` is the motion axis. `datumOffset` (mm, SLIDER / "
-                "CYLINDRICAL) shifts the second instance's connector so the mate "
-                "reads that value in the current pose. `limits` [min,max] (mm; deg for REVOLUTE). "
+                "are reused per (instance, point, axis). Mate `type` FASTENED (default), "
+                "SLIDER, CYLINDRICAL or REVOLUTE; `axis` is the motion axis. Onshape snaps a new "
+                "mate's connectors together, so every mate reads 0 in the current pose. `limits` "
+                "[min,max] (mm; deg for REVOLUTE); `datumOffset` says what the current pose is "
+                "called in those limits (limits are shifted by -datumOffset). Fix one instance "
+                "first, or the solver may move the grounded-looking side instead. "
                 "Instances needing a compound rotation are rejected. Do not mate two members of the "
                 "same Group. Returns one {ok,status,feature_id} per mate."
             ),
@@ -2023,7 +2025,7 @@ async def list_tools() -> list[Tool]:
                                 "type": {"type": "string", "enum": ["FASTENED", "SLIDER", "CYLINDRICAL", "REVOLUTE"]},
                                 "axis": {"type": "string", "enum": ["X", "Y", "Z"]},
                                 "point": {"type": "array", "items": {"type": "number"}, "description": "World point in mm (pivot for REVOLUTE)"},
-                                "datumOffset": {"type": "number", "description": "mm; mate value in the current pose (SLIDER/CYLINDRICAL)"},
+                                "datumOffset": {"type": "number", "description": "mm or deg; what the current pose is called in `limits` (limits shift by -datumOffset)"},
                                 "limits": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                             },
                             "required": ["first", "second"],
@@ -5196,12 +5198,19 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 point = [float(v) for v in m.get("point", [0, 0, 0])]
                 datum = float(m.get("datumOffset", 0.0))
                 mname = m.get("name") or f"{mtype.title()} {i + 1}"
+                # An API-created mate snaps its two connectors together, so they
+                # must already coincide (the mate reads 0 in the current pose).
+                # datumOffset therefore shifts the limits, not a connector:
+                # verified 2026-12-03, a -22 mm connector offset dragged the lift 22 mm.
+                limits = m.get("limits")
+                if limits is not None and datum:
+                    limits = [float(limits[0]) - datum, float(limits[1]) - datum]
                 try:
                     mc1 = await _connector(m["first"], point, axis, 0.0)
-                    mc2 = await _connector(m["second"], point, axis, -datum)
+                    mc2 = await _connector(m["second"], point, axis, 0.0)
                     res = await apply_assembly_feature_and_check(
                         client, doc_id, ws_id, asm_eid,
-                        mate_payload(mname, mtype, mc1, mc2, m.get("limits")),
+                        mate_payload(mname, mtype, mc1, mc2, limits),
                     )
                     results.append({"name": mname, "ok": res.ok, "status": res.status,
                                     "feature_id": res.feature_id, "error_message": res.error_message})
