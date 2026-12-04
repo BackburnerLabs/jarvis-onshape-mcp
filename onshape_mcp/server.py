@@ -596,14 +596,35 @@ async def list_tools() -> list[Tool]:
                 "patched feature still regenerates. Pass `name` to rename the "
                 "feature in the tree (with or without `updates`). Parameter "
                 "updates return the same `changes` diff as the create tools. "
-                "Queries (sketch plane, entities, scope) can't be changed here."
+                "Queries (sketch plane, entities, scope) can't be changed here. "
+                "With elementType ASSEMBLY it edits an assembly feature in "
+                "place (mate connector translationX/Y/Z or rotation, mate "
+                "limits, a Group's members via add/removeOccurrences); the "
+                "feature id is kept, so mates that reference it stay attached."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
-                    "elementId": {"type": "string", "description": "Part Studio element ID"},
+                    "elementId": {"type": "string", "description": "Part Studio or Assembly element ID"},
+                    # [bbl-patch] assembly feature editing
+                    "elementType": {
+                        "type": "string",
+                        "enum": ["PARTSTUDIO", "ASSEMBLY"],
+                        "default": "PARTSTUDIO",
+                        "description": "ASSEMBLY to edit a mate, mate connector or group.",
+                    },
+                    "addOccurrences": {
+                        "type": "array",
+                        "items": {"type": "array", "items": {"type": "string"}},
+                        "description": "ASSEMBLY only: instance paths to add to the feature's occurrence list (e.g. Group members).",
+                    },
+                    "removeOccurrences": {
+                        "type": "array",
+                        "items": {"type": "array", "items": {"type": "string"}},
+                        "description": "ASSEMBLY only: instance paths to remove from the feature's occurrence list.",
+                    },
                     "featureId": {"type": "string", "description": "ID of the feature to update"},
                     "updates": {
                         "type": "array",
@@ -3793,6 +3814,39 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
         except Exception as e:
             logger.exception("Unexpected error in delete_feature_by_name")
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+
+    elif name == "update_feature" and arguments.get("elementType") == "ASSEMBLY":
+        # [bbl-patch] edit an assembly feature in place
+        try:
+            res = await assembly_manager.update_feature(
+                arguments["documentId"],
+                arguments["workspaceId"],
+                arguments["elementId"],
+                arguments["featureId"],
+                updates=arguments.get("updates") or [],
+                name=arguments.get("name"),
+                add_occurrences=arguments.get("addOccurrences"),
+                remove_occurrences=arguments.get("removeOccurrences"),
+            )
+            status = res["featureStatus"]
+            feat = res["feature"]
+            payload = {
+                "ok": status == "OK",
+                "status": status,
+                "feature_id": arguments["featureId"],
+                "feature_type": feat.get("featureType", ""),
+                "feature_name": feat.get("name", ""),
+                "error_message": None if status == "OK" else f"Feature state after update: {status}",
+                "tool": name,
+            }
+            return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+        except httpx.HTTPStatusError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
+        except ValueError as e:  # bad featureId / parameterId: caller error, no traceback
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+        except Exception as e:
+            logger.exception("Unexpected error updating assembly feature")
             return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
 
     elif name == "update_feature":

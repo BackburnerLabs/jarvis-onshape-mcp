@@ -1,8 +1,59 @@
 """Assembly management for Onshape."""
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 from .client import OnshapeClient
+
+
+# [bbl-patch] Pure helper so the patch logic is testable without the API.
+def patch_assembly_feature(
+    feature: Dict[str, Any],
+    updates: Optional[List[Dict[str, Any]]] = None,
+    name: Optional[str] = None,
+    add_occurrences: Optional[List[List[str]]] = None,
+    remove_occurrences: Optional[List[List[str]]] = None,
+) -> Dict[str, Any]:
+    """Apply parameter / name / occurrence-list edits to a feature dict in place.
+
+    updates: [{parameterId, expression?, value?}]. expression sets a quantity
+    (a nullable quantity such as a mate limit is switched on); value sets an
+    enum or boolean. add/remove_occurrences edit the first occurrence-list
+    parameter (e.g. a Group's members); each item is an instance path.
+    """
+    params = feature.setdefault("parameters", [])
+    by_id = {p.get("parameterId"): p for p in params}
+    for upd in updates or []:
+        pid = upd.get("parameterId")
+        if pid not in by_id:
+            raise ValueError(
+                f"Feature {feature.get('name')!r} has no parameter {pid!r}; "
+                f"has: {sorted(k for k in by_id if k)}"
+            )
+        p = by_id[pid]
+        if "expression" in upd:
+            p["expression"] = upd["expression"]
+            if "isNull" in p:
+                p["isNull"] = False
+        if "value" in upd:
+            p["value"] = upd["value"]
+    if name:
+        feature["name"] = name
+    if add_occurrences or remove_occurrences:
+        occ = next(
+            (p for p in params if "Occurrence" in p.get("btType", "") and p.get("queries") is not None
+             and p.get("parameterId") in ("occurrencesQuery", "instances", "occurrences")),
+            None,
+        )
+        if occ is None:
+            raise ValueError(f"Feature {feature.get('name')!r} has no occurrence list to edit")
+        drop = [list(r) for r in (remove_occurrences or [])]
+        occ["queries"] = [q for q in occ["queries"] if list(q.get("path", [])) not in drop]
+        have = [list(q.get("path", [])) for q in occ["queries"]]
+        for path in add_occurrences or []:
+            if list(path) in have:
+                continue
+            occ["queries"].append({"btType": "BTMIndividualOccurrenceQuery-626", "path": list(path)})
+    return feature
 
 
 class AssemblyManager:
@@ -200,6 +251,49 @@ class AssemblyManager:
             f"/features/featureid/{encoded_fid}"
         )
         return await self.client.delete(path)
+
+    # [bbl-patch] Edit an existing assembly feature in place (mate connector
+    # offsets, mate limits, group members). Keeping the feature id keeps every
+    # mate that references it.
+    async def update_feature(
+        self,
+        document_id: str,
+        workspace_id: str,
+        element_id: str,
+        feature_id: str,
+        updates: Optional[List[Dict[str, Any]]] = None,
+        name: Optional[str] = None,
+        add_occurrences: Optional[List[List[str]]] = None,
+        remove_occurrences: Optional[List[List[str]]] = None,
+    ) -> Dict[str, Any]:
+        """Patch one assembly feature and POST it back.
+
+        Returns {"feature": <patched feature>, "featureStatus": str}.
+        """
+        listing = await self.get_features(document_id, workspace_id, element_id)
+        feature = next(
+            (f for f in listing.get("features", []) if f.get("featureId") == feature_id),
+            None,
+        )
+        if feature is None:
+            raise ValueError(f"No assembly feature with id {feature_id!r}")
+        patch_assembly_feature(
+            feature,
+            updates=updates,
+            name=name,
+            add_occurrences=add_occurrences,
+            remove_occurrences=remove_occurrences,
+        )
+        path = (
+            f"/api/v9/assemblies/d/{document_id}/w/{workspace_id}/e/{element_id}"
+            f"/features/featureid/{quote(feature_id, safe='')}"
+        )
+        response = await self.client.post(path, data={"feature": feature})
+        state = (response or {}).get("featureState") or {}
+        return {
+            "feature": (response or {}).get("feature", feature),
+            "featureStatus": state.get("featureStatus", "UNKNOWN"),
+        }
 
     async def get_features(
         self, document_id: str, workspace_id: str, element_id: str

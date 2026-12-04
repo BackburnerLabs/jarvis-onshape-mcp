@@ -353,7 +353,8 @@ Copied from a UI-built origin mate. Pass `{"origin": true}` as an occurrence que
 - Limits use `BTMParameterNullableQuantity-807` (`nullableQuantity`): `limitZMin`/`limitZMax` for sliders, `limitAxialZMin`/`limitAxialZMax` for revolutes.
 
 ### API limits and other traps
-- `update_feature` is Part Studio only. To change an assembly mate, run `delete_feature(elementType: "ASSEMBLY")` and recreate it. Without `elementType` the delete goes to the Part Studio endpoint and returns 400.
+- To change an assembly mate, mate connector or group in place, use `update_feature` with `elementType: "ASSEMBLY"`. For example, set `translationX` on a connector, or edit a Group's members with `addOccurrences`/`removeOccurrences`. The feature id stays the same, so mates that reference the connector stay attached. It only edits parameters the feature already has. To change a query (which part a connector sits on), delete with `delete_feature(elementType: "ASSEMBLY")` and recreate. Without `elementType` both tools go to the Part Studio endpoint.
+- Transforming one member of a Group moves the whole Group. Take an instance out of the Group (`removeOccurrences`) before you move it alone.
 - Making a subassembly flexible is UI-only (right-click the instance, then **Make flexible**).
 - Inserting a subassembly: `add_assembly_instances` with `isAssembly` places it (single-axis rotation). For a compound rotation insert at the origin, then `transform_instance`: rotations compose as Rz·Ry·Rx and are applied relative to the current pose. Instances it could not move are listed under `unplaced`.
 - `add_assembly_instances` diffs the instance list before and after, so never run it in parallel with other inserts.

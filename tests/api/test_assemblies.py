@@ -354,3 +354,76 @@ class TestAssemblyManager:
         path = call_args[0][0]
         assert "/features" in path
         assert sample_document_ids["document_id"] in path
+
+
+# [bbl-patch] in-place assembly feature edits
+from onshape_mcp.api.assemblies import patch_assembly_feature  # noqa: E402
+
+
+def _mc():
+    return {
+        "featureId": "MC1", "name": "Mate connector 1", "featureType": "mateConnector",
+        "parameters": [
+            {"btType": "BTMParameterQuantity-147", "parameterId": "translationX", "expression": "0 mm"},
+            {"btType": "BTMParameterNullableQuantity-807", "parameterId": "limitZMax", "expression": "0 mm", "isNull": True},
+            {"btType": "BTMParameterBoolean-144", "parameterId": "transform", "value": False},
+        ],
+    }
+
+
+def _group():
+    return {
+        "featureId": "G1", "name": "Group 1", "featureType": "mateGroup",
+        "parameters": [{
+            "btType": "BTMParameterQueryWithOccurrenceList-67", "parameterId": "occurrencesQuery",
+            "queries": [{"btType": "BTMIndividualOccurrenceQuery-626", "path": ["A"]},
+                        {"btType": "BTMIndividualOccurrenceQuery-626", "path": ["B"]}],
+        }],
+    }
+
+
+def test_patch_sets_expression_value_and_nullable():
+    f = patch_assembly_feature(_mc(), updates=[
+        {"parameterId": "translationX", "expression": "29.5 mm"},
+        {"parameterId": "limitZMax", "expression": "10 mm"},
+        {"parameterId": "transform", "value": True},
+    ], name="Renamed")
+    p = {x["parameterId"]: x for x in f["parameters"]}
+    assert p["translationX"]["expression"] == "29.5 mm"
+    assert p["limitZMax"]["isNull"] is False
+    assert p["transform"]["value"] is True
+    assert f["name"] == "Renamed"
+
+
+def test_patch_unknown_parameter_raises():
+    with pytest.raises(ValueError, match="no parameter"):
+        patch_assembly_feature(_mc(), updates=[{"parameterId": "nope", "expression": "1 mm"}])
+
+
+def test_patch_group_members():
+    f = patch_assembly_feature(_group(), add_occurrences=[["C"], ["A"]], remove_occurrences=[["B"]])
+    assert [q["path"] for q in f["parameters"][0]["queries"]] == [["A"], ["C"]]
+
+
+@pytest.mark.asyncio
+async def test_update_feature_posts_patched_feature(onshape_client, sample_document_ids):
+    am = AssemblyManager(onshape_client)
+    onshape_client.get = AsyncMock(return_value={"features": [_mc()]})
+    onshape_client.post = AsyncMock(return_value={"featureState": {"featureStatus": "OK"}, "feature": {"name": "Mate connector 1"}})
+    res = await am.update_feature(
+        sample_document_ids["document_id"], sample_document_ids["workspace_id"], sample_document_ids["element_id"],
+        "MC1", updates=[{"parameterId": "translationX", "expression": "5 mm"}],
+    )
+    assert res["featureStatus"] == "OK"
+    path, = onshape_client.post.call_args.args
+    assert path.endswith("/features/featureid/MC1")
+    sent = onshape_client.post.call_args.kwargs["data"]["feature"]
+    assert sent["parameters"][0]["expression"] == "5 mm"
+
+
+@pytest.mark.asyncio
+async def test_update_feature_missing_id(onshape_client, sample_document_ids):
+    am = AssemblyManager(onshape_client)
+    onshape_client.get = AsyncMock(return_value={"features": []})
+    with pytest.raises(ValueError, match="No assembly feature"):
+        await am.update_feature("d", "w", "e", "X")
