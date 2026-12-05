@@ -122,12 +122,16 @@ class OnshapeClient:
 
     # [bbl-patch] Request accounting ------------------------------------------
     _ID_SEGMENT = re.compile(r"/[0-9a-f]{24}(?=/|$)")
-    _FEATURE_ID = re.compile(r"/featureid/[^/]+")
+    # [bbl-patch] Feature and instance node ids end the path and may themselves
+    # contain "/" or "+" (e.g. "M/oGcjeGI1ZNk99hX"), so match up to any query string.
+    _FEATURE_ID = re.compile(r"/featureid/[^?]+")
+    _NODE_ID = re.compile(r"/nodeid/[^?]+")
 
     @classmethod
     def _normalize_path(cls, path: str) -> str:
-        """Collapse document/workspace/element ids so calls group by endpoint."""
+        """Collapse document/workspace/element, feature and instance ids so calls group by endpoint."""
         path = cls._ID_SEGMENT.sub("/{id}", path)
+        path = cls._NODE_ID.sub("/nodeid/{nid}", path)  # [bbl-patch]
         return cls._FEATURE_ID.sub("/featureid/{fid}", path)
 
     def _record_call(self, method: str, path: str) -> None:

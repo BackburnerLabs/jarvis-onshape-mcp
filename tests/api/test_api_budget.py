@@ -24,6 +24,24 @@ def test_normalize_path_collapses_ids():
     )
 
 
+@pytest.mark.parametrize("node_id", ["MP08F+5HLfqrt1bo+", "M2mWpmx/rXEgYvKKa"])
+def test_normalize_path_collapses_instance_node_ids(node_id):
+    # [bbl-patch] every instance delete groups under one endpoint, whatever the id holds
+    path = f"/api/v9/assemblies/d/{D}/w/{W}/e/{E}/instance/nodeid/{node_id}"
+    assert (
+        OnshapeClient._normalize_path(path)
+        == "/api/v9/assemblies/d/{id}/w/{id}/e/{id}/instance/nodeid/{nid}"
+    )
+
+
+def test_normalize_path_feature_id_with_slash_and_query():
+    path = f"/api/v9/assemblies/d/{D}/w/{W}/e/{E}/features/featureid/M/oGcjeGI1ZNk99hX?x=1"
+    assert (
+        OnshapeClient._normalize_path(path)
+        == "/api/v9/assemblies/d/{id}/w/{id}/e/{id}/features/featureid/{fid}?x=1"
+    )
+
+
 def test_usage_summary_counts_by_tool_and_endpoint_and_resets():
     c = _client()
     token = current_tool.set("create_extrude")
