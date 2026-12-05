@@ -1681,14 +1681,19 @@ async def list_tools() -> list[Tool]:
                 "their place in the history (1 request per feature that picks "
                 "geometry) and the expected volume/bbox (1 request). Pass "
                 "`outputPath` to write the list to a file and get only a summary. "
-                "Replay it with `apply_feature_list`."
+                "Replay it with `apply_feature_list`. With `assembly: true` the "
+                "element is an Assembly and the result is an assembly list "
+                "(1 request): parts, instances with world transforms, and "
+                "fastened / revolute / slider / cylindrical mates as a world "
+                "point and axis."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "documentId": {"type": "string"},
                     "workspaceId": {"type": "string"},
-                    "elementId": {"type": "string", "description": "Part Studio element ID"},
+                    "elementId": {"type": "string", "description": "Part Studio element ID (or Assembly with `assembly`)"},
+                    "assembly": {"type": "boolean", "description": "Export an Assembly as an assembly list. Default false."},
                     "resolveGeometry": {
                         "type": "boolean",
                         "description": "Measure referenced faces/edges (1 request). Default true.",
@@ -1720,7 +1725,12 @@ async def list_tools() -> list[Tool]:
                 "Studio after editing the list, pass the same `statePath`: "
                 "`mode: diff` (no requests) shows unchanged / changed / new / "
                 "removed features; `mode: sync` updates changed features in "
-                "place (IDs kept), deletes removed ones and appends new ones."
+                "place (IDs kept), deletes removed ones and appends new ones. "
+                "An assembly list (format `assembly-list`) replays into the "
+                "Assembly `elementId`: parts given as a feature list are built "
+                "in new Part Studios first, instances are inserted and moved to "
+                "their transforms, mates are added in place, and the final "
+                "positions are compared (plan / apply modes)."
             ),
             inputSchema={
                 "type": "object",
@@ -5439,6 +5449,23 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         # [bbl-patch] Part Studio -> portable feature list (ir/onshape_reader.py)
         try:
             d, w, e = arguments["documentId"], arguments["workspaceId"], arguments["elementId"]
+            if arguments.get("assembly"):
+                from .analysis.default_names import DEFINITION_PARAMS as _DEF_PARAMS
+                from .ir.assembly import read_assembly
+
+                definition = await assembly_manager.get_assembly_definition(d, w, e, params=_DEF_PARAMS)
+                al = read_assembly(definition, document_id=d)
+                doc = al.model_dump(mode="json", exclude_none=True)
+                payload = {"ok": True, "tool": name, "summary": al.summary(), "warnings": al.warnings,
+                           "unsupported_mates": [m.name for m in al.mates if m.unsupported]}
+                out_path = arguments.get("outputPath")
+                if out_path:
+                    with open(out_path, "w", encoding="utf-8") as fh:
+                        json.dump(doc, fh, indent=2)
+                    payload["output_path"] = out_path
+                else:
+                    payload["assembly_list"] = doc
+                return [TextContent(type="text", text=json.dumps(payload, indent=2))]
             features_doc = await partstudio_manager.get_features(d, w, e)
             fl = read_feature_list(features_doc)
             resolved = 0
@@ -5474,12 +5501,34 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             from .ir.schema import FeatureList as _FeatureList
 
             if arguments.get("featureList") is not None:
-                fl = _FeatureList.model_validate(arguments["featureList"])
+                raw_doc = arguments["featureList"]
             elif arguments.get("inputPath"):
                 with open(arguments["inputPath"], encoding="utf-8") as fh:
-                    fl = _FeatureList.model_validate(json.load(fh))
+                    raw_doc = json.load(fh)
             else:
                 raise ValueError("pass `featureList` or `inputPath`")
+            from .ir.assembly import (
+                AssemblyCompiler, AssemblyList, AssemblyState, is_assembly_list, plan_assembly,
+            )
+            if is_assembly_list(raw_doc):
+                # [bbl-patch] assembly list -> instances + in-place mates (ir/assembly.py)
+                al = AssemblyList.model_validate(raw_doc)
+                astate = AssemblyState.load(arguments.get("statePath"))
+                mode = arguments.get("mode", "plan")
+                if mode == "plan":
+                    payload = {"tool": name, "mode": "plan",
+                               **plan_assembly(al, target_document=arguments["documentId"], state=astate)}
+                elif mode == "apply":
+                    compiler = AssemblyCompiler(
+                        client, assembly_manager, partstudio_manager, featurescript_manager,
+                        arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                        state=astate, state_path=arguments.get("statePath"),
+                    )
+                    payload = {"tool": name, "mode": "apply", **(await compiler.apply(al))}
+                else:
+                    raise ValueError("assembly lists support mode plan or apply")
+                return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+            fl = _FeatureList.model_validate(raw_doc)
             state_path = arguments.get("statePath")
             state = CompileState.load(state_path) if state_path else CompileState()
             track = bool(arguments.get("trackChanges", False))
