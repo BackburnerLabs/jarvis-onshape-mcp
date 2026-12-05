@@ -28,6 +28,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# [bbl-patch] local OpenCascade kernel for simulate_feature_list
+kernel = [
+    "build123d>=0.9",
+]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",

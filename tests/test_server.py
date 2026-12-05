@@ -312,7 +312,7 @@ class TestCreateExtrude:
     """Test the create_extrude tool handler (structured-JSON return)."""
 
     @pytest.mark.asyncio
-    @patch("onshape_mcp.server.apply_feature_and_check")
+    @patch("onshape_mcp.ops.extrude.apply_feature_and_check")
     async def test_create_extrude_success(self, mock_apply):
         mock_apply.return_value = _mock_apply_result(
             feature_id="extrude123", feature_name="TestExtrude", feature_type="extrude"
@@ -333,7 +333,7 @@ class TestCreateExtrude:
         assert parsed["feature_type"] == "extrude"
 
     @pytest.mark.asyncio
-    @patch("onshape_mcp.server.apply_feature_and_check")
+    @patch("onshape_mcp.ops.extrude.apply_feature_and_check")
     async def test_create_extrude_reports_onshape_error(self, mock_apply):
         """ERROR featureStatus surfaces as ok=false (the whole point)."""
         mock_apply.return_value = _mock_apply_result(
@@ -354,7 +354,7 @@ class TestCreateExtrude:
         assert "Sketch region" in (parsed["error_message"] or "")
 
     @pytest.mark.asyncio
-    @patch("onshape_mcp.server.apply_feature_and_check")
+    @patch("onshape_mcp.ops.extrude.apply_feature_and_check")
     async def test_create_extrude_with_variable_depth(self, mock_apply):
         mock_apply.return_value = _mock_apply_result(feature_type="extrude")
 
@@ -367,7 +367,7 @@ class TestCreateExtrude:
         assert _json.loads(result[0].text)["ok"] is True
 
     @pytest.mark.asyncio
-    @patch("onshape_mcp.server.apply_feature_and_check")
+    @patch("onshape_mcp.ops.extrude.apply_feature_and_check")
     async def test_create_extrude_with_operation_type(self, mock_apply):
         mock_apply.return_value = _mock_apply_result(feature_type="extrude")
 
@@ -381,7 +381,7 @@ class TestCreateExtrude:
             assert _json.loads(result[0].text)["ok"] is True
 
     @pytest.mark.asyncio
-    @patch("onshape_mcp.server.apply_feature_and_check")
+    @patch("onshape_mcp.ops.extrude.apply_feature_and_check")
     async def test_create_extrude_http_error(self, mock_apply):
         mock_response = Mock()
         mock_response.status_code = 404
@@ -414,7 +414,7 @@ class TestCreateExtrude:
         assert parsed["status"] == "EXCEPTION"
 
     @pytest.mark.asyncio
-    @patch("onshape_mcp.server.apply_feature_and_check")
+    @patch("onshape_mcp.ops.extrude.apply_feature_and_check")
     async def test_create_extrude_symmetric_end_type(self, mock_apply):
         """endType=SYMMETRIC reaches the builder and lands in the payload."""
         mock_apply.return_value = _mock_apply_result(feature_type="extrude")

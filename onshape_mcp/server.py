@@ -30,7 +30,9 @@ from .api.versions import VersionManager  # [bbl-patch]
 from .builders.sketch import SketchBuilder, SketchPlane
 from .api.sketch_inspect import inspect_sketch as _inspect_sketch_feature, list_sketches as _list_sketches
 from .api.sketch_render import render_sketch_png as _render_sketch_png
-from .builders.extrude import ExtrudeBuilder, ExtrudeEndType, ExtrudeType
+from .ops import extrude as extrude_ops  # [bbl-patch]
+from .ir.onshape_reader import read_features as read_feature_list, resolve_refs as resolve_feature_refs  # [bbl-patch]
+from .ir import check as feature_list_check  # [bbl-patch]
 from .builders.thicken import ThickenBuilder, ThickenType
 from .api.assemblies import AssemblyManager
 from .api.drawing_section import DrawingSectionManager  # [bbl-patch]
@@ -119,6 +121,8 @@ count). When reporting to the user, mention the session count at milestones.
 - create_part_studio / create_assembly — new elements inside a doc
 - delete_document / delete_feature / delete_feature_by_name — cleanup
 - create_version — preview: true summarizes changes since the last version + draft description; then create (only when the user asks)
+- export_feature_list / apply_feature_list — Part Studio history as a portable JSON feature list, and its native replay (plan, then apply; resumable)
+- simulate_feature_list — build a feature list locally (OpenCascade), 0 Onshape requests: expected volume/bbox per feature, optional STEP/STL
 
 ### Sketching
 - create_sketch — multi-primitive sketch. Two modes:
@@ -1660,6 +1664,126 @@ async def list_tools() -> list[Tool]:
                     "elementId": {"type": "string", "description": "Part Studio element ID"},
                 },
                 "required": ["documentId", "workspaceId", "elementId"],
+            },
+        ),
+        # [bbl-patch] Part Studio -> portable feature list
+        Tool(
+            name="export_feature_list",
+            description=(
+                "Read a Part Studio's feature tree into a portable feature list "
+                "(JSON, mm/deg): sketches in `create_sketch` constraint-first "
+                "shape with their entity IDs, simple extrudes and variables as "
+                "typed features, every other feature as `native` with its exact "
+                "parameters. Features the format can't hold come back as "
+                "`unsupported` with a reason, never dropped. With "
+                "`resolveGeometry` (default true) it also measures what replay "
+                "needs: face-sketch frames (1 request), picked edges/faces at "
+                "their place in the history (1 request per feature that picks "
+                "geometry) and the expected volume/bbox (1 request). Pass "
+                "`outputPath` to write the list to a file and get only a summary. "
+                "Replay it with `apply_feature_list`. With `assembly: true` the "
+                "element is an Assembly and the result is an assembly list "
+                "(1 request): parts, instances with world transforms, and "
+                "fastened / revolute / slider / cylindrical mates as a world "
+                "point and axis."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Part Studio element ID (or Assembly with `assembly`)"},
+                    "assembly": {"type": "boolean", "description": "Export an Assembly as an assembly list. Default false."},
+                    "resolveGeometry": {
+                        "type": "boolean",
+                        "description": "Measure referenced faces/edges (1 request). Default true.",
+                    },
+                    "outputPath": {
+                        "type": "string",
+                        "description": "Optional absolute path; the list is written there as JSON.",
+                    },
+                },
+                "required": ["documentId", "workspaceId", "elementId"],
+            },
+        ),
+        # [bbl-patch] portable feature list -> native features
+        Tool(
+            name="apply_feature_list",
+            description=(
+                "Replay a feature list (from `export_feature_list`, or written "
+                "by hand / another tool) into a Part Studio as native features. "
+                "`mode: plan` (default) makes no requests: it lists each step, "
+                "the request count and anything that blocks replay "
+                "(unsupported features, unmeasured references). `mode: apply` "
+                "builds the features in order: 1 request each, +1 for a "
+                "feature that sits on or picks model geometry (matched by "
+                "measured point/normal), +1 at the end to compare volume/bbox "
+                "with the list's `check`. It stops at the first feature that "
+                "fails. Pass `statePath` to save progress (source id -> new "
+                "feature id) and resume a stopped run. Give the list inline "
+                "(`featureList`) or as a file (`inputPath`). To update a Part "
+                "Studio after editing the list, pass the same `statePath`: "
+                "`mode: diff` (no requests) shows unchanged / changed / new / "
+                "removed features; `mode: sync` updates changed features in "
+                "place (IDs kept), deletes removed ones and appends new ones. "
+                "An assembly list (format `assembly-list`) replays into the "
+                "Assembly `elementId`: parts given as a feature list are built "
+                "in new Part Studios first, instances are inserted and moved to "
+                "their transforms, mates are added in place, and the final "
+                "positions are compared (plan / apply modes)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Target Part Studio element ID"},
+                    "featureList": {"type": "object", "description": "The feature list JSON."},
+                    "inputPath": {"type": "string", "description": "Absolute path of a feature list JSON file."},
+                    "mode": {"type": "string", "enum": ["plan", "apply", "diff", "sync"], "description": "Default plan. diff/sync need statePath from an earlier apply."},
+                    "statePath": {
+                        "type": "string",
+                        "description": "Absolute path of a progress file; created if missing, resumed if present.",
+                    },
+                    "trackChanges": {
+                        "type": "boolean",
+                        "description": "Per-feature change diff (+2 requests per feature). Default false.",
+                    },
+                    "verify": {
+                        "type": "boolean",
+                        "description": "Compare final volume/bbox with the list's check (1 request). Default true.",
+                    },
+                },
+                "required": ["documentId", "workspaceId", "elementId"],
+            },
+        ),
+        # [bbl-patch] local kernel preview of a feature list (ir/kernel.py)
+        Tool(
+            name="simulate_feature_list",
+            description=(
+                "Build a feature list locally with OpenCascade, spending NO "
+                "Onshape requests. Returns each feature's expected solid "
+                "count / volume / bbox and stops at the first feature the "
+                "local kernel can't build (supported: variables, sketches of "
+                "lines/arcs/circles, extrudes, fillets, equal-offset chamfers). "
+                "Use it to iterate on a list before `apply_feature_list`. "
+                "`writeCheck: true` stores the final result as the list's "
+                "`check` in `inputPath` (only when the whole list simulated). "
+                "`exportPath` writes a .step or .stl to look at. Fillet/chamfer "
+                "results are marked approximate (corner blends differ slightly "
+                "from Onshape). Needs the server's `kernel` extra."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "featureList": {"type": "object", "description": "The feature list JSON."},
+                    "inputPath": {"type": "string", "description": "Absolute path of a feature list JSON file."},
+                    "writeCheck": {
+                        "type": "boolean",
+                        "description": "Write the simulated result as `check` into inputPath. Default false.",
+                    },
+                    "exportPath": {"type": "string", "description": "Absolute .step or .stl path to export the result."},
+                },
             },
         ),
         # === Feature Tools ===
@@ -3207,52 +3331,6 @@ def _feature_apply_json(
     return json.dumps(payload, indent=2)
 
 
-# Standard datum plane deterministic ids. Anything else in a sketch's
-# `sketchPlane` parameter signals the sketch was placed on a picked face.
-_STANDARD_PLANE_IDS = frozenset({"JCC", "JDC", "JEC"})
-
-
-async def _sketch_is_on_face(
-    document_id: str,
-    workspace_id: str,
-    element_id: str,
-    sketch_feature_id: str,
-) -> bool:
-    """Return True if the named sketch was placed on a picked face (vs a
-    standard Front/Top/Right plane).
-
-    Walks the sketch feature's `sketchPlane` parameter and checks whether the
-    referenced deterministic id matches a default plane (JCC/JDC/JEC) or
-    something else. Returns False on any lookup or shape error so callers
-    fall back to legacy behavior rather than crash.
-    """
-    try:
-        feats = await partstudio_manager.get_features(
-            document_id, workspace_id, element_id
-        )
-        sketch = next(
-            (
-                f for f in feats.get("features", []) or []
-                if f.get("featureId") == sketch_feature_id
-            ),
-            None,
-        )
-        if not sketch:
-            return False
-        for p in sketch.get("parameters", []) or []:
-            if p.get("parameterId") != "sketchPlane":
-                continue
-            queries = p.get("queries") or []
-            for q in queries:
-                ids = q.get("deterministicIds") or []
-                for ent_id in ids:
-                    if ent_id and ent_id not in _STANDARD_PLANE_IDS:
-                        return True
-        return False
-    except Exception:  # noqa: BLE001
-        return False
-
-
 async def _resolve_sketch_plane_id(
     arguments: dict,
 ) -> tuple[str, SketchPlane, list[str]]:
@@ -3712,93 +3790,29 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
 
     elif name == "create_extrude":
+        # [bbl-patch] Logic lives in ops/extrude.py, shared with batch callers.
         try:
-            raw_op = arguments.get("operationType", "NEW")
-            try:
-                op_type = ExtrudeType[raw_op]
-            except KeyError:
-                return [TextContent(type="text", text=_exception_json(
-                    ValueError(
-                        f"Invalid operationType {raw_op!r}; must be NEW | ADD | REMOVE | INTERSECT"
-                    ),
-                    tool_name=name,
-                ))]
-            raw_end = arguments.get("endType", "BLIND")
-            try:
-                end_type = ExtrudeEndType[raw_end]
-            except KeyError:
-                return [TextContent(type="text", text=_exception_json(
-                    ValueError(
-                        f"Invalid endType {raw_end!r}; must be BLIND | SYMMETRIC"
-                    ),
-                    tool_name=name,
-                ))]
-            # Smart default for the silent-no-op trap (dogfooder #7): a REMOVE
-            # extrude on a sketch placed on a picked face cuts AWAY from the
-            # face by default, which means cutting into air -- Onshape returns
-            # `INFO: nothing to cut`, helper reports ok=true, Claude moves on
-            # unaware. When `oppositeDirection` isn't passed explicitly AND
-            # the operation is REMOVE AND the sketch lives on a picked face,
-            # default to True so the cut goes INTO material. Surface a `notes`
-            # entry in the response so callers see what got auto-decided.
-            # Auto-flip oppositeDirection on REMOVE+faceId. Earlier the check
-            # gated on `"oppositeDirection" in arguments` — but MCP clients
-            # fill schema defaults before dispatch, so `{oppositeDirection:
-            # false}` could arrive even when the LLM omitted the field. We
-            # now treat None and absent the same, and auto-flip on REMOVE+
-            # faceId unless the caller explicitly opts out via
-            # `forceOppositeDirection` (rare override for cutting through
-            # from underneath). The tool schema no longer declares a False
-            # default so clean clients don't auto-fill.
-            opp_raw = arguments.get("oppositeDirection")
-            force_flag = arguments.get("forceOppositeDirection")  # explicit override
-            opp = bool(opp_raw) if opp_raw is not None else False
-            notes: list[str] = []
-            if op_type == ExtrudeType.REMOVE and force_flag is None:
-                on_face = await _sketch_is_on_face(
-                    arguments["documentId"],
-                    arguments["workspaceId"],
-                    arguments["elementId"],
-                    arguments["sketchFeatureId"],
-                )
-                if on_face:
-                    opp = True
-                    notes.append(
-                        "auto-set oppositeDirection=true because this REMOVE "
-                        "extrude is sketched on a picked face — cutting INTO "
-                        "the material, not out into air. Pass "
-                        "`forceOppositeDirection: false` to override and "
-                        "extrude away from the face (e.g. cutting through "
-                        "from underneath)."
-                    )
-            elif force_flag is not None:
-                opp = bool(force_flag)
-                notes.append(
-                    f"forceOppositeDirection={bool(force_flag)} honored explicitly; "
-                    "auto-detect skipped. Only use this when you need the non-default "
-                    "direction on a REMOVE-on-face cut."
-                )
-
-            extrude = ExtrudeBuilder(
-                name=arguments.get("name", "Extrude"),
-                sketch_feature_id=arguments["sketchFeatureId"],
-                operation_type=op_type,
-                opposite_direction=opp,
-                end_type=end_type,
-            )
-            extrude.set_depth(arguments["depth"], variable_name=arguments.get("variableDepth"))
-
-            result = await apply_feature_and_check(
+            op = await extrude_ops.create_extrude(
                 client,
+                partstudio_manager,
                 arguments["documentId"],
                 arguments["workspaceId"],
                 arguments["elementId"],
-                extrude.build(),
+                sketch_feature_id=arguments["sketchFeatureId"],
+                depth=arguments["depth"],
+                operation_type=arguments.get("operationType", "NEW"),
+                end_type=arguments.get("endType", "BLIND"),
+                name=arguments.get("name", "Extrude"),
+                variable_depth=arguments.get("variableDepth"),
+                opposite_direction=arguments.get("oppositeDirection"),
+                force_opposite_direction=arguments.get("forceOppositeDirection"),
                 track_changes=bool(arguments.get("trackChanges", True)),
             )
             return [TextContent(type="text", text=_feature_apply_json(
-                result, tool_name=name, notes=notes,
+                op.result, tool_name=name, notes=op.notes,
             ))]
+        except ValueError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
         except httpx.HTTPStatusError as e:
             logger.error(f"API error creating extrude: {e.response.status_code} - {e.response.text[:500]}")
             return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
@@ -5430,6 +5444,161 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         except Exception as e:
             logger.exception("Unexpected error rendering sketch")
             return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+
+    elif name == "export_feature_list":
+        # [bbl-patch] Part Studio -> portable feature list (ir/onshape_reader.py)
+        try:
+            d, w, e = arguments["documentId"], arguments["workspaceId"], arguments["elementId"]
+            if arguments.get("assembly"):
+                from .analysis.default_names import DEFINITION_PARAMS as _DEF_PARAMS
+                from .ir.assembly import read_assembly
+
+                definition = await assembly_manager.get_assembly_definition(d, w, e, params=_DEF_PARAMS)
+                al = read_assembly(definition, document_id=d)
+                doc = al.model_dump(mode="json", exclude_none=True)
+                payload = {"ok": True, "tool": name, "summary": al.summary(), "warnings": al.warnings,
+                           "unsupported_mates": [m.name for m in al.mates if m.unsupported]}
+                out_path = arguments.get("outputPath")
+                if out_path:
+                    with open(out_path, "w", encoding="utf-8") as fh:
+                        json.dump(doc, fh, indent=2)
+                    payload["output_path"] = out_path
+                else:
+                    payload["assembly_list"] = doc
+                return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+            features_doc = await partstudio_manager.get_features(d, w, e)
+            fl = read_feature_list(features_doc)
+            resolved = 0
+            if arguments.get("resolveGeometry", True):
+                resolved = await resolve_feature_refs(fl, featurescript_manager, d, w, e)
+                fl.check = await feature_list_check.measure(featurescript_manager, d, w, e)
+            doc = fl.model_dump(mode="json", exclude_none=True)
+            payload: dict = {
+                "ok": True,
+                "tool": name,
+                "summary": fl.summary(),
+                "refs_resolved": resolved,
+                "warnings": fl.warnings,
+            }
+            out_path = arguments.get("outputPath")
+            if out_path:
+                with open(out_path, "w", encoding="utf-8") as fh:
+                    json.dump(doc, fh, indent=2)
+                payload["output_path"] = out_path
+            else:
+                payload["feature_list"] = doc
+            return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+        except httpx.HTTPStatusError as ex:
+            return [TextContent(type="text", text=_exception_json(ex, tool_name=name, status_code=ex.response.status_code))]
+        except Exception as ex:
+            logger.exception("Unexpected error exporting feature list")
+            return [TextContent(type="text", text=_exception_json(ex, tool_name=name))]
+
+    elif name == "apply_feature_list":
+        # [bbl-patch] feature list -> native features (ir/compiler.py)
+        try:
+            from .ir.compiler import CompileState, FeatureListCompiler, plan as plan_feature_list
+            from .ir.schema import FeatureList as _FeatureList
+
+            if arguments.get("featureList") is not None:
+                raw_doc = arguments["featureList"]
+            elif arguments.get("inputPath"):
+                with open(arguments["inputPath"], encoding="utf-8") as fh:
+                    raw_doc = json.load(fh)
+            else:
+                raise ValueError("pass `featureList` or `inputPath`")
+            from .ir.assembly import (
+                AssemblyCompiler, AssemblyList, AssemblyState, is_assembly_list, plan_assembly,
+            )
+            if is_assembly_list(raw_doc):
+                # [bbl-patch] assembly list -> instances + in-place mates (ir/assembly.py)
+                al = AssemblyList.model_validate(raw_doc)
+                astate = AssemblyState.load(arguments.get("statePath"))
+                mode = arguments.get("mode", "plan")
+                if mode == "plan":
+                    payload = {"tool": name, "mode": "plan",
+                               **plan_assembly(al, target_document=arguments["documentId"], state=astate)}
+                elif mode == "apply":
+                    compiler = AssemblyCompiler(
+                        client, assembly_manager, partstudio_manager, featurescript_manager,
+                        arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                        state=astate, state_path=arguments.get("statePath"),
+                    )
+                    payload = {"tool": name, "mode": "apply", **(await compiler.apply(al))}
+                else:
+                    raise ValueError("assembly lists support mode plan or apply")
+                return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+            fl = _FeatureList.model_validate(raw_doc)
+            state_path = arguments.get("statePath")
+            state = CompileState.load(state_path) if state_path else CompileState()
+            track = bool(arguments.get("trackChanges", False))
+            verify = bool(arguments.get("verify", True))
+            mode = arguments.get("mode", "plan")
+            if mode in ("diff", "sync") and not (state_path and state.done):
+                raise ValueError(f"mode {mode} needs `statePath` from an earlier apply")
+            if mode == "plan":
+                payload = {"tool": name, "mode": "plan",
+                           **plan_feature_list(fl, track_changes=track, verify=verify, state=state)}
+            elif mode == "diff":
+                from .ir.compiler import diff as diff_feature_list
+                payload = {"tool": name, "mode": "diff", **diff_feature_list(fl, state)}
+            elif mode == "sync":
+                compiler = FeatureListCompiler(
+                    client, featurescript_manager,
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                    track_changes=track, state=state, state_path=state_path,
+                )
+                payload = {"tool": name, "mode": "sync", **(await compiler.sync(fl, verify=verify))}
+            else:
+                compiler = FeatureListCompiler(
+                    client, featurescript_manager,
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                    track_changes=track, state=state, state_path=state_path,
+                )
+                payload = {"tool": name, "mode": "apply", **(await compiler.apply(fl, verify=verify))}
+            return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+        except httpx.HTTPStatusError as ex:
+            return [TextContent(type="text", text=_exception_json(ex, tool_name=name, status_code=ex.response.status_code))]
+        except Exception as ex:
+            logger.exception("Unexpected error applying feature list")
+            return [TextContent(type="text", text=_exception_json(ex, tool_name=name))]
+
+    elif name == "simulate_feature_list":
+        # [bbl-patch] local kernel, no Onshape requests (ir/kernel.py)
+        try:
+            from .ir.kernel import KernelUnavailable, simulate as simulate_feature_list
+            from .ir.schema import FeatureList as _FeatureList
+
+            path = arguments.get("inputPath")
+            if arguments.get("featureList") is not None:
+                fl = _FeatureList.model_validate(arguments["featureList"])
+            elif path:
+                with open(path, encoding="utf-8") as fh:
+                    fl = _FeatureList.model_validate(json.load(fh))
+            else:
+                raise ValueError("pass `featureList` or `inputPath`")
+            try:
+                sim = simulate_feature_list(fl, export_path=arguments.get("exportPath"))
+            except KernelUnavailable as ex:
+                return [TextContent(type="text", text=json.dumps(
+                    {"ok": False, "tool": name, "error": str(ex)}, indent=2))]
+            payload = {"ok": True, "tool": name, **sim}
+            if fl.check and sim.get("check"):
+                payload["matches_list_check"] = not feature_list_check.compare(fl.check, sim["check"])
+            if arguments.get("writeCheck"):
+                if not path:
+                    raise ValueError("`writeCheck` needs `inputPath`")
+                if sim["complete"]:
+                    fl.check = sim["check"]
+                    with open(path, "w", encoding="utf-8") as fh:
+                        json.dump(fl.model_dump(mode="json", exclude_none=True), fh, indent=2)
+                    payload["check_written"] = True
+                else:
+                    payload["check_written"] = False
+            return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+        except Exception as ex:
+            logger.exception("Unexpected error simulating feature list")
+            return [TextContent(type="text", text=_exception_json(ex, tool_name=name))]
 
     elif name == "list_sketches":
         try:
