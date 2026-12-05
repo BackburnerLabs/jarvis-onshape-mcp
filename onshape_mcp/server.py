@@ -2249,6 +2249,9 @@ async def list_tools() -> list[Tool]:
                 "Give `placements` [{x,y,z, axis?:'X'|'Y'|'Z', angleDeg?}] (bare numbers mm; "
                 "rotation about the part origin, applied before the translation) or `count` + "
                 "`start` [x,y,z] + `step` [dx,dy,dz] (+ optional axis/angleDeg for all). "
+                "For a compound orientation give rotateX/rotateY/rotateZ (degrees) instead of "
+                "axis/angleDeg, in a placement or for all: composed Rz*Ry*Rx about the part "
+                "origin, like transform_instance, so no follow-up move is needed. "
                 "Returns the new instance ids in placement order."
             ),
             inputSchema={
@@ -2269,6 +2272,10 @@ async def list_tools() -> list[Tool]:
                     "step": {"type": "array", "items": {"type": ["number", "string"]}},
                     "axis": {"type": "string", "enum": ["X", "Y", "Z"]},
                     "angleDeg": {"type": "number"},
+                    # [bbl-patch] compound rotation for count mode (placements take the same keys)
+                    "rotateX": {"type": "number", "description": "Degrees; with rotateY/rotateZ composes Rz*Ry*Rx about the part origin. Not with axis/angleDeg."},
+                    "rotateY": {"type": "number", "description": "Degrees."},
+                    "rotateZ": {"type": "number", "description": "Degrees."},
                 },
                 "required": ["documentId", "workspaceId", "elementId", "partStudioElementId"],
             },

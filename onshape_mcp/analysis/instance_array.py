@@ -6,8 +6,10 @@ repeated parts are inserted as separate instances of the SAME part and
 positioned explicitly. The BOM still shows one line with a quantity.
 
 A placement is {x, y, z} (bare numbers mm, or unit strings) plus an optional
-rotation {axis: "X"|"Y"|"Z", angleDeg}. Rotation is applied about the part's
-origin, then the translation. `linear_placements` expands start + step x count.
+rotation: either {axis: "X"|"Y"|"Z", angleDeg} or a compound
+{rotateX?, rotateY?, rotateZ?} in degrees, composed Rz * Ry * Rx exactly like
+transform_instance. Rotation is applied about the part's origin, then the
+translation. `linear_placements` expands start + step x count.
 """
 
 from __future__ import annotations
@@ -17,28 +19,56 @@ from typing import Any, Dict, List, Sequence
 
 from ..builders._units import parse_length
 
+# [bbl-patch] compound rotation keys, same names and order as transform_instance
+EULER_KEYS = ("rotateX", "rotateY", "rotateZ")
+
 
 def _m(v: Any) -> float:
     return parse_length(v).meters
 
 
-def placement_matrix(p: Dict[str, Any]) -> List[float]:
-    """16-element row-major transform (meters) for one placement."""
-    axis = str(p.get("axis", "Z")).upper()
-    a = math.radians(float(p.get("angleDeg", 0.0) or 0.0))
+def _axis_rotation(axis: str, deg: float) -> List[List[float]]:
+    """3x3 rotation about one world axis, with exact 0 / +-1 at quarter turns."""
+    a = math.radians(deg)
     c, s = math.cos(a), math.sin(a)
     if abs(c) < 1e-12:
         c = 0.0
     if abs(s) < 1e-12:
         s = 0.0
     if axis == "X":
-        r = [[1, 0, 0], [0, c, -s], [0, s, c]]
-    elif axis == "Y":
-        r = [[c, 0, s], [0, 1, 0], [-s, 0, c]]
-    elif axis == "Z":
-        r = [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+        return [[1, 0, 0], [0, c, -s], [0, s, c]]
+    if axis == "Y":
+        return [[c, 0, s], [0, 1, 0], [-s, 0, c]]
+    if axis == "Z":
+        return [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+    raise ValueError(f"axis must be X, Y or Z, got {axis!r}")
+
+
+def _matmul(a: List[List[float]], b: List[List[float]]) -> List[List[float]]:
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def _deg(v: Any) -> float:
+    return float(v or 0.0)
+
+
+def placement_matrix(p: Dict[str, Any]) -> List[float]:
+    """16-element row-major transform (meters) for one placement."""
+    euler = [_deg(p.get(k)) for k in EULER_KEYS]  # [bbl-patch]
+    angle = _deg(p.get("angleDeg"))
+    if any(euler):
+        # [bbl-patch] compound rotation in one placement: Rz * Ry * Rx, the
+        # same convention transform_instance uses, so no follow-up call is needed.
+        if angle:
+            raise ValueError(
+                "Give either axis/angleDeg or rotateX/rotateY/rotateZ in a placement, not both."
+            )
+        r = _matmul(_axis_rotation("Z", euler[2]),
+                    _matmul(_axis_rotation("Y", euler[1]), _axis_rotation("X", euler[0])))
+        # Products of exact quarter-turn factors stay exact; clear float dust anyway.
+        r = [[0.0 if abs(v) < 1e-12 else v for v in row] for row in r]
     else:
-        raise ValueError(f"axis must be X, Y or Z, got {axis!r}")
+        r = _axis_rotation(str(p.get("axis", "Z")).upper(), angle)
     tx, ty, tz = _m(p.get("x", 0)), _m(p.get("y", 0)), _m(p.get("z", 0))
     return [
         r[0][0], r[0][1], r[0][2], tx,
@@ -75,5 +105,6 @@ def resolve_placements(args: Dict[str, Any]) -> List[Dict[str, Any]]:
             args.get("step", [0, 0, 0]),
             axis=args.get("axis"),
             angleDeg=args.get("angleDeg"),
+            **{k: args.get(k) for k in EULER_KEYS},  # [bbl-patch]
         )
     raise ValueError("Pass `placements` or `count` (+ `start`, `step`).")

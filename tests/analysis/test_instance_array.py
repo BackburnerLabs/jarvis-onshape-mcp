@@ -40,6 +40,33 @@ def test_linear_placements_stack():
     assert ps[0]["x"] == 0
 
 
+@pytest.mark.parametrize("rx,ry,rz", [(90, 0, 180), (0, -90, 90), (30, 45, -60), (0, 0, 90)])
+def test_compound_rotation_matches_transform_instance(rx, ry, rz):
+    # [bbl-patch] rotateX/Y/Z in a placement compose like transform_instance (Rz*Ry*Rx)
+    from onshape_mcp.builders.mate import build_transform_matrix
+
+    m = placement_matrix({"x": 12, "y": -3, "z": 7, "rotateX": rx, "rotateY": ry, "rotateZ": rz})
+    assert m == pytest.approx(build_transform_matrix(tx=12, ty=-3, tz=7, rx=rx, ry=ry, rz=rz), abs=1e-12)
+
+
+def test_compound_quarter_turns_are_exact():
+    # Exact 0/+-1 entries let add_assembly_instances group equal placements into one move.
+    m = placement_matrix({"rotateY": -90, "rotateZ": 90})
+    rows = [m[0:3], m[4:7], m[8:11]]
+    assert rows == [[0, -1, 0], [0, 0, -1], [1, 0, 0]]
+
+
+def test_compound_and_single_axis_rotation_rejected_together():
+    with pytest.raises(ValueError):
+        placement_matrix({"axis": "Z", "angleDeg": 90, "rotateX": 90})
+
+
+def test_count_mode_passes_compound_rotation():
+    ps = resolve_placements({"count": 2, "step": [5, 0, 0], "rotateX": 90, "rotateZ": 180})
+    assert ps[1]["rotateX"] == 90 and ps[1]["rotateZ"] == 180 and "rotateY" not in ps[1]
+    assert placement_matrix(ps[0])[0:3] == [-1, 0, 0]
+
+
 def test_resolve_prefers_explicit_placements():
     explicit = [{"x": 1}, {"x": 2}]
     assert resolve_placements({"placements": explicit, "count": 5}) == explicit
