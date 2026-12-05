@@ -72,3 +72,10 @@ def test_probe_snapshots_feed_compute_diff():
 
 def test_parse_body_probe_empty_studio():
     assert parse_body_probe([]) == ([], {})
+
+
+def test_closed_edge_reports_measured_length():
+    raw = _arr([_body(1e-6, [], [["JPB", "CIRCLE", 0.15, 0.01, 0, 0.15, 0.01, 0, 0.0503]], [])])
+    bodies, _ = parse_body_probe(_unwrap_fsvalue(raw))
+    diff = compute_diff([], bodies)
+    assert round(diff["edges_added"][0]["length_mm"], 1) == 50.3

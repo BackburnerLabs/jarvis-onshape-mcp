@@ -19,7 +19,7 @@ from .client import OnshapeClient
 
 # Rows are flat number arrays (meters) to keep the response small:
 #   face: [id, type, ox, oy, oz, nx, ny, nz, radius]   (radius -1 = none)
-#   edge: [id, type, sx, sy, sz, ex, ey, ez]
+#   edge: [id, type, sx, sy, sz, ex, ey, ez, length]   (length -1 = unknown)
 #   vertex: [x, y, z]
 # Sketch regions and construction planes are left out, as in /bodydetails.
 # Plane faces report a point on the face and its outward normal; curved faces
@@ -80,7 +80,7 @@ function(context is Context, queries) {
         var edgeRows = makeArray(size(edges));
         for (var i = 0; i < size(edges); i += 1) {
             var ed = edges[i];
-            var row = [transientQueriesToStrings(ed), "OTHER", 0, 0, 0, 0, 0, 0];
+            var row = [transientQueriesToStrings(ed), "OTHER", 0, 0, 0, 0, 0, 0, -1];
             try silent {
                 var c = evCurveDefinition(context, {"edge": ed});
                 if (c is Line) {
@@ -92,6 +92,9 @@ function(context is Context, queries) {
                 } else {
                     if (c.curveType != undefined) { row[1] = toString(c.curveType); }
                 }
+            }
+            try silent {
+                row[8] = evLength(context, {"entities": ed}) / meter;
             }
             try silent {
                 var ends = evEdgeTangentLines(context, {"edge": ed, "parameters": [0, 1]});
@@ -138,15 +141,14 @@ def _face(row: List[Any]) -> Dict[str, Any]:
 
 
 def _edge(row: List[Any]) -> Dict[str, Any]:
-    eid, etype, sx, sy, sz, ex, ey, ez = (list(row) + [None] * 8)[:8]
-    return {
-        "id": eid,
-        "curve": {"type": str(etype or "OTHER").lower()},
-        "geometry": {
-            "startPoint": _pt(sx or 0, sy or 0, sz or 0),
-            "endPoint": _pt(ex or 0, ey or 0, ez or 0),
-        },
+    eid, etype, sx, sy, sz, ex, ey, ez, length = (list(row) + [None] * 9)[:9]
+    geometry: Dict[str, Any] = {
+        "startPoint": _pt(sx or 0, sy or 0, sz or 0),
+        "endPoint": _pt(ex or 0, ey or 0, ez or 0),
     }
+    if length is not None and float(length) >= 0:
+        geometry["length"] = float(length)  # true arc length; closed edges too
+    return {"id": eid, "curve": {"type": str(etype or "OTHER").lower()}, "geometry": geometry}
 
 
 def parse_body_probe(result: Any) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:

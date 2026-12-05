@@ -75,6 +75,8 @@ def _edge_map(bodies: List[Dict[str, Any]]) -> Dict[Any, Dict[str, Any]]:
 
 def _edge_length_m(edge: Dict[str, Any]) -> Optional[float]:
     geom = edge.get("geometry") or {}
+    if isinstance(geom.get("length"), (int, float)):  # [bbl-patch] probe's measured length
+        return float(geom["length"])
     start = _vec(geom.get("startPoint"))
     end = _vec(geom.get("endPoint"))
     if start is None or end is None:
