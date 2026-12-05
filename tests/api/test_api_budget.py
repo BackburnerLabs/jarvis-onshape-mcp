@@ -104,28 +104,70 @@ async def test_describe_defaults_to_one_view_and_one_probe():
     renderer.render_part_studio_views.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_track_changes_reuses_previous_after_snapshot():
-    feature_apply._SNAPSHOT_CACHE.clear()
+def _probe_client():
+    """Fake client: feature POSTs bump write_seq, FS probes return one box body."""
     client = MagicMock()
     client.write_seq = 0
+    client.probe_calls = 0
 
     async def post(path, data=None, params=None):
+        if path.endswith("/featurescript"):
+            client.probe_calls += 1
+            return {"result": {"btType": "BTFSValueArray", "value": []}}
         client.write_seq += 1
         return {"featureState": {"featureStatus": "OK"}, "feature": {"featureId": "F"}}
 
     client.post = AsyncMock(side_effect=post)
-    client.get = AsyncMock(return_value={"bodies": []})
+    client.get = AsyncMock(return_value={})
+    return client
+
+
+@pytest.mark.asyncio
+async def test_track_changes_uses_one_probe_per_snapshot_and_reuses_it():
+    feature_apply._SNAPSHOT_CACHE.clear()
+    client = _probe_client()
 
     await apply_feature_and_check(client, D, W, E, {"feature": {}}, track_changes=True)
-    assert client.get.await_count == 4  # before + after (bodydetails, mass)
+    assert client.probe_calls == 2  # before + after
+    client.get.assert_not_awaited()  # no bodydetails / massproperties
 
-    client.get.reset_mock()
+    client.probe_calls = 0
     await apply_feature_and_check(client, D, W, E, {"feature": {}}, track_changes=True)
-    assert client.get.await_count == 2  # after only; before came from cache
+    assert client.probe_calls == 1  # after only; before came from cache
 
-    client.get.reset_mock()
+    client.probe_calls = 0
     client.write_seq += 1  # some other write happened
     await apply_feature_and_check(client, D, W, E, {"feature": {}}, track_changes=True)
-    assert client.get.await_count == 4
+    assert client.probe_calls == 2
+    feature_apply._SNAPSHOT_CACHE.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("feature", [
+    {"btType": "BTMSketch-151", "featureType": "newSketch"},
+    {"btType": "BTMFeature-134", "featureType": "cPlane"},
+])
+async def test_creating_sketch_or_plane_keeps_snapshot_current(feature):
+    feature_apply._SNAPSHOT_CACHE.clear()
+    client = _probe_client()
+    await apply_feature_and_check(client, D, W, E, {"feature": {}}, track_changes=True)
+
+    await apply_feature_and_check(client, D, W, E, {"feature": feature})
+    client.probe_calls = 0
+    await apply_feature_and_check(client, D, W, E, {"feature": {}}, track_changes=True)
+    assert client.probe_calls == 1  # sketch/plane didn't invalidate the snapshot
+    feature_apply._SNAPSHOT_CACHE.clear()
+
+
+@pytest.mark.asyncio
+async def test_updating_a_sketch_invalidates_snapshot():
+    feature_apply._SNAPSHOT_CACHE.clear()
+    client = _probe_client()
+    await apply_feature_and_check(client, D, W, E, {"feature": {}}, track_changes=True)
+
+    sketch = {"feature": {"btType": "BTMSketch-151", "featureType": "newSketch"}}
+    await apply_feature_and_check(client, D, W, E, sketch, operation="update", feature_id="S")
+    client.probe_calls = 0
+    await apply_feature_and_check(client, D, W, E, {"feature": {}}, track_changes=True)
+    assert client.probe_calls == 2  # edited sketch may move downstream solids
     feature_apply._SNAPSHOT_CACHE.clear()

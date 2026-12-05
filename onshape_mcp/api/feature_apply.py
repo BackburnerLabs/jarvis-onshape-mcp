@@ -19,16 +19,19 @@ from typing import Any, Dict, List, Literal, Optional
 from loguru import logger
 from pydantic import BaseModel, Field
 
+from .body_probe import probe_bodies  # [bbl-patch]
 from .client import OnshapeClient
 
 
 FeatureStatus = Literal["OK", "INFO", "WARNING", "ERROR", "UNKNOWN"]
 
 
-# [bbl-patch] Last (bodydetails, massproperties) snapshot per Part Studio, taken
-# right after a feature built, tagged with the client's write_seq at that time.
-# The next track_changes apply reuses it as its "before" state when no other
-# write has gone through this server since, saving two requests per feature.
+# [bbl-patch] Last body snapshot per Part Studio (from body_probe, in the
+# bodydetails/massproperties layout), taken right after a feature built, tagged
+# with the client's write_seq at that time. The next track_changes apply reuses
+# it as its "before" state when no other write has gone through this server
+# since (creating a sketch, plane or mate connector keeps it current), saving
+# one request per feature.
 # Edits made outside this server (the Onshape UI) aren't detected.
 _SNAPSHOT_CACHE: Dict[tuple, tuple] = {}
 
@@ -39,6 +42,19 @@ def _cached_before(client: Any, key: tuple) -> Optional[tuple]:
     if isinstance(seq, int) and cached and cached[0] == seq:
         return cached[1], cached[2]
     return None
+
+
+# [bbl-patch] Features that never change solid or sheet bodies when created.
+_NON_SOLID_FEATURE_TYPES = {"cPlane", "mateConnector"}
+
+
+def _is_non_solid_feature(payload: Dict[str, Any]) -> bool:
+    feature = payload.get("feature") if isinstance(payload, dict) else None
+    if not isinstance(feature, dict):
+        return False
+    if str(feature.get("btType", "")).startswith("BTMSketch"):
+        return True
+    return feature.get("featureType") in _NON_SOLID_FEATURE_TYPES
 
 
 class FeatureApplyResult(BaseModel):
@@ -120,16 +136,23 @@ async def apply_feature_and_check(
         bodies_before, mass_before = cached
     elif track_changes:
         try:
-            bd = await client.get(
-                f"/api/v9/partstudios/d/{document_id}/w/{workspace_id}/e/{element_id}/bodydetails"
-            )
-            bodies_before = bd.get("bodies") or []
-            mass_before = await client.get(
-                f"/api/v9/partstudios/d/{document_id}/w/{workspace_id}/e/{element_id}/massproperties"
+            # [bbl-patch] one FeatureScript probe instead of bodydetails + massproperties
+            bodies_before, mass_before = await probe_bodies(
+                client, document_id, workspace_id, element_id
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"track_changes: before-snapshot failed ({e}); skipping diff")
             bodies_before = None
+
+    # [bbl-patch] Creating a sketch / plane / mate connector leaves the solids
+    # alone, so a current snapshot stays current across it.
+    seq_before_post = getattr(client, "write_seq", None)
+    keep_snapshot = (
+        operation == "create"
+        and not track_changes
+        and _is_non_solid_feature(feature_payload)
+        and _cached_before(client, cache_key) is not None
+    )
 
     response = await client.post(path, data=feature_payload)
 
@@ -179,12 +202,8 @@ async def apply_feature_and_check(
     changes: Optional[Dict[str, Any]] = None
     if track_changes and bodies_before is not None and ok:
         try:
-            bd_after = await client.get(
-                f"/api/v9/partstudios/d/{document_id}/w/{workspace_id}/e/{element_id}/bodydetails"
-            )
-            bodies_after = bd_after.get("bodies") or []
-            mass_after = await client.get(
-                f"/api/v9/partstudios/d/{document_id}/w/{workspace_id}/e/{element_id}/massproperties"
+            bodies_after, mass_after = await probe_bodies(  # [bbl-patch]
+                client, document_id, workspace_id, element_id
             )
             seq = getattr(client, "write_seq", None)  # [bbl-patch]
             if isinstance(seq, int):
@@ -198,7 +217,12 @@ async def apply_feature_and_check(
             logger.warning(f"track_changes: diff failed ({e}); skipping")
             changes = None
 
-    if changes is None:  # [bbl-patch] no fresh after-snapshot: drop the cache
+    if keep_snapshot:  # [bbl-patch] retag the still-valid snapshot
+        seq = getattr(client, "write_seq", None)
+        entry = _SNAPSHOT_CACHE.get(cache_key)
+        if entry and entry[0] == seq_before_post and isinstance(seq, int):
+            _SNAPSHOT_CACHE[cache_key] = (seq, entry[1], entry[2])
+    elif changes is None:  # [bbl-patch] no fresh after-snapshot: drop the cache
         _SNAPSHOT_CACHE.pop(cache_key, None)
 
     return FeatureApplyResult(
