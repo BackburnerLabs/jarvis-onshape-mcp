@@ -1142,7 +1142,7 @@ class TestAssemblyTools:
         ]
         await call_tool("create_slider_mate", {
             "documentId": "d", "workspaceId": "w", "elementId": "e",
-            "firstInstanceId": "a", "secondInstanceId": "b",
+            "explicitConnectors": True, "firstInstanceId": "a", "secondInstanceId": "b",
             "firstFaceId": "f1", "secondFaceId": "f2",
         })
         names = [c.args[4]["feature"]["name"] for c in mock_apply.await_args_list]
@@ -1328,7 +1328,7 @@ class TestAssemblyTools:
 
         result = await call_tool("create_fastened_mate", {
             "documentId": "d", "workspaceId": "w", "elementId": "asm123",
-            "firstInstanceId": "inst1", "secondInstanceId": "inst2",
+            "explicitConnectors": True, "firstInstanceId": "inst1", "secondInstanceId": "inst2",
             "firstFaceId": "JHW", "secondFaceId": "JKW",
             "name": "MyMate",
         })
@@ -1354,7 +1354,7 @@ class TestAssemblyTools:
 
         await call_tool("create_fastened_mate", {
             "documentId": "d", "workspaceId": "w", "elementId": "e",
-            "firstInstanceId": "inst1", "secondInstanceId": "inst2",
+            "explicitConnectors": True, "firstInstanceId": "inst1", "secondInstanceId": "inst2",
             "firstFaceId": "JHW", "secondFaceId": "JKW",
             "name": "Offset Mate",
             "firstOffsetX": 2.5, "firstOffsetY": -1.0,
@@ -1380,7 +1380,7 @@ class TestAssemblyTools:
         ]
         await call_tool("create_fastened_mate", {
             "documentId": "d", "workspaceId": "w", "elementId": "e",
-            "firstInstanceId": "a", "secondInstanceId": "b",
+            "explicitConnectors": True, "firstInstanceId": "a", "secondInstanceId": "b",
             "firstFaceId": "f1", "secondFaceId": "f2",
             "firstOffsetX": "0.5 in",
         })
@@ -1463,7 +1463,7 @@ class TestAssemblyTools:
         ]
         result = await call_tool("create_revolute_mate", {
             "documentId": "d", "workspaceId": "w", "elementId": "e",
-            "firstInstanceId": "inst1", "secondInstanceId": "inst2",
+            "explicitConnectors": True, "firstInstanceId": "inst1", "secondInstanceId": "inst2",
             "firstFaceId": "JHW", "secondFaceId": "JKW",
         })
         import json as _json
@@ -1521,7 +1521,7 @@ class TestAssemblyTools:
         ]
         result = await call_tool("create_slider_mate", {
             "documentId": "d", "workspaceId": "w", "elementId": "e",
-            "firstInstanceId": "inst1", "secondInstanceId": "inst2",
+            "explicitConnectors": True, "firstInstanceId": "inst1", "secondInstanceId": "inst2",
             "firstFaceId": "JHW", "secondFaceId": "JKW",
             "name": "Drawer Slide",
         })
@@ -1596,7 +1596,7 @@ class TestAssemblyTools:
         ]
         result = await call_tool("create_cylindrical_mate", {
             "documentId": "d", "workspaceId": "w", "elementId": "e",
-            "firstInstanceId": "inst1", "secondInstanceId": "inst2",
+            "explicitConnectors": True, "firstInstanceId": "inst1", "secondInstanceId": "inst2",
             "firstFaceId": "JHW", "secondFaceId": "JKW",
         })
         import json as _json
@@ -2858,3 +2858,43 @@ class TestUnknownTool:
         """Test calling an unknown tool."""
         with pytest.raises(ValueError, match="Unknown tool"):
             await call_tool("unknown_tool", {})
+
+
+# [bbl-patch] Default mates carry their connectors inline: one request.
+class TestInlineConnectorMates:
+    @staticmethod
+    def _ok(fid="mate1"):
+        from onshape_mcp.api.feature_apply import FeatureApplyResult
+        return FeatureApplyResult(ok=True, status="OK", feature_id=fid, feature_name="m", feature_type="mate")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool,mate_type", [
+        ("create_fastened_mate", "FASTENED"),
+        ("create_revolute_mate", "REVOLUTE"),
+        ("create_slider_mate", "SLIDER"),
+        ("create_cylindrical_mate", "CYLINDRICAL"),
+    ])
+    async def test_mate_is_one_feature_with_implicit_connectors(self, tool, mate_type):
+        with patch("onshape_mcp.server.apply_assembly_feature_and_check", new=AsyncMock(return_value=self._ok())) as apply:
+            result = await call_tool(tool, {
+                "documentId": "d", "workspaceId": "w", "elementId": "e",
+                "firstInstanceId": "i1", "secondInstanceId": "i2",
+                "firstFaceId": "JHW", "secondFaceId": "JKW", "name": "M",
+                "firstOffsetZ": 2,
+            })
+        assert json.loads(result[0].text)["ok"] is True
+        assert apply.await_count == 1
+        feature = apply.await_args.args[4]["feature"]
+        assert feature["btType"] == "BTMMate-64"
+        mcs = feature["mateConnectors"]
+        assert len(mcs) == 2
+        assert all(mc["implicit"] and mc["isHidden"] for mc in mcs)
+        assert all(mc["featureId"].startswith("M") and len(mc["featureId"]) == 17 for mc in mcs)
+        assert mcs[0]["featureId"] != mcs[1]["featureId"]
+        query = next(p for p in feature["parameters"] if p["parameterId"] == "mateConnectorsQuery")
+        assert [q["featureId"] for q in query["queries"]] == [mc["featureId"] for mc in mcs]
+        mate_type_param = next(p for p in feature["parameters"] if p["parameterId"] == "mateType")
+        assert mate_type_param["value"] == mate_type
+        origin = next(p for p in mcs[0]["parameters"] if p["parameterId"] == "originQuery")["queries"][0]
+        assert origin["path"] == ["i1"] and origin["deterministicIds"] == ["JHW"]
+        assert any(p.get("parameterId") == "translationZ" for p in mcs[0]["parameters"])

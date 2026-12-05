@@ -4,6 +4,7 @@ import os
 import sys
 import asyncio
 import base64
+import secrets  # [bbl-patch]
 import json
 import re  # [bbl-patch]
 import time  # [bbl-patch]
@@ -1055,10 +1056,11 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "explicitConnectors": {"type": "boolean", "default": False, "description": "Create the two mate connectors as separate, visible features (3 requests). Default false: they live inside the mate, as when you click faces in the UI (1 request)."},  # [bbl-patch]
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
                     "elementId": {"type": "string", "description": "Assembly element ID"},
-                    "name": {"type": "string", "description": "Mate name. Omit for Onshape's next default, e.g. 'Fastened 3'. Its connectors are named 'Mate connector N'."},  # [bbl-patch]
+                    "name": {"type": "string", "description": "Mate name. Omit for Onshape's next default, e.g. 'Fastened 3'. With explicitConnectors its connectors are named 'Mate connector N'."},  # [bbl-patch]
                     "firstInstanceId": {"type": "string", "description": "First instance ID"},
                     "secondInstanceId": {"type": "string", "description": "Second instance ID"},
                     "firstFaceId": {"type": "string", "description": "Face deterministic ID on the first instance (from body details)"},
@@ -1079,6 +1081,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "explicitConnectors": {"type": "boolean", "default": False, "description": "Create the two mate connectors as separate, visible features (3 requests). Default false: they live inside the mate, as when you click faces in the UI (1 request)."},  # [bbl-patch]
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
                     "elementId": {"type": "string", "description": "Assembly element ID"},
@@ -1105,6 +1108,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "explicitConnectors": {"type": "boolean", "default": False, "description": "Create the two mate connectors as separate, visible features (3 requests). Default false: they live inside the mate, as when you click faces in the UI (1 request)."},  # [bbl-patch]
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
                     "elementId": {"type": "string", "description": "Assembly element ID"},
@@ -1131,6 +1135,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "explicitConnectors": {"type": "boolean", "default": False, "description": "Create the two mate connectors as separate, visible features (3 requests). Default false: they live inside the mate, as when you click faces in the UI (1 request)."},  # [bbl-patch]
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
                     "elementId": {"type": "string", "description": "Assembly element ID"},
@@ -3443,6 +3448,11 @@ def _settle_namers(result: Any) -> None:
     _NAMERS_IN_USE.clear()
 
 
+def _new_feature_id() -> str:
+    """[bbl-patch] A fresh Onshape-style feature id ("M" + 16 base64 chars) for an implicit connector."""
+    return "M" + base64.b64encode(secrets.token_bytes(12)).decode()
+
+
 async def _create_mate(
     onshape_client,
     document_id: str,
@@ -3459,6 +3469,7 @@ async def _create_mate(
     first_offset: tuple[float, float, float] | None = None,
     second_offset: tuple[float, float, float] | None = None,
     namer: "DefaultNamer | None" = None,  # [bbl-patch] Onshape-style connector names
+    explicit_connectors: bool = False,  # [bbl-patch] False: connectors live inside the mate
 ) -> FeatureApplyResult:
     """Create a mate between two instances using explicit mate connectors.
 
@@ -3482,6 +3493,29 @@ async def _create_mate(
         FeatureApplyResult representing the final mate (or the first failing
         MC/mate step if something earlier broke).
     """
+    if not explicit_connectors:  # [bbl-patch] one request: implicit connectors, as the UI makes them
+        mate = MateBuilder(name=mate_name, mate_type=mate_type)
+        inline = []
+        for face_id, instance_id, offset in (
+            (first_face_id, first_instance_id, first_offset),
+            (second_face_id, second_instance_id, second_offset),
+        ):
+            mc = MateConnectorBuilder(name="Mate connector", face_id=face_id, occurrence_path=[instance_id])
+            if offset:
+                mc.set_translation(*offset)
+            feature = mc.build()["feature"]
+            feature.update(featureId=_new_feature_id(), implicit=True, isHidden=True)
+            inline.append(feature)
+        mate.set_first_connector(inline[0]["featureId"])
+        mate.set_second_connector(inline[1]["featureId"])
+        if min_limit is not None and max_limit is not None:
+            mate.set_limits(min_limit, max_limit)
+        payload = mate.build()
+        payload["feature"]["mateConnectors"] = inline
+        return await apply_assembly_feature_and_check(
+            onshape_client, document_id, workspace_id, element_id, payload,
+        )
+
     # MC1
     mc1 = MateConnectorBuilder(
         name=namer.connector() if namer else f"{mate_name} - MC1",  # [bbl-patch]
@@ -4913,9 +4947,14 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                     client, arguments["documentId"], arguments["workspaceId"], arguments["elementId"], mb.build(),
                 )
                 return [TextContent(type="text", text=_feature_apply_json(mate_result, tool_name=name))]
-            namer = await _default_namer(
-                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
-            )  # [bbl-patch]
+            # [bbl-patch] Names are only needed for an unnamed mate or for explicit connectors.
+            namer = (
+                await _default_namer(
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                )
+                if not arguments.get("name") or arguments.get("explicitConnectors")
+                else None
+            )
             mate_result = await _create_mate(
                 client,
                 arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
@@ -4923,6 +4962,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 arguments["firstFaceId"], arguments["secondFaceId"],
                 arguments.get("name") or namer.mate(MateType.FASTENED), MateType.FASTENED,
                 namer=namer,
+                explicit_connectors=bool(arguments.get("explicitConnectors", False)),  # [bbl-patch]
                 first_offset=_extract_offsets(arguments, "first"),
                 second_offset=_extract_offsets(arguments, "second"),
             )
@@ -4935,9 +4975,14 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "create_revolute_mate":
         try:
-            namer = await _default_namer(
-                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
-            )  # [bbl-patch]
+            # [bbl-patch] Names are only needed for an unnamed mate or for explicit connectors.
+            namer = (
+                await _default_namer(
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                )
+                if not arguments.get("name") or arguments.get("explicitConnectors")
+                else None
+            )
             mate_result = await _create_mate(
                 client,
                 arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
@@ -4945,6 +4990,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 arguments["firstFaceId"], arguments["secondFaceId"],
                 arguments.get("name") or namer.mate(MateType.REVOLUTE), MateType.REVOLUTE,
                 namer=namer,
+                explicit_connectors=bool(arguments.get("explicitConnectors", False)),  # [bbl-patch]
                 min_limit=arguments.get("minLimit"), max_limit=arguments.get("maxLimit"),
                 first_offset=_extract_offsets(arguments, "first"),
                 second_offset=_extract_offsets(arguments, "second"),
@@ -4958,9 +5004,14 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "create_slider_mate":
         try:
-            namer = await _default_namer(
-                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
-            )  # [bbl-patch]
+            # [bbl-patch] Names are only needed for an unnamed mate or for explicit connectors.
+            namer = (
+                await _default_namer(
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                )
+                if not arguments.get("name") or arguments.get("explicitConnectors")
+                else None
+            )
             mate_result = await _create_mate(
                 client,
                 arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
@@ -4968,6 +5019,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 arguments["firstFaceId"], arguments["secondFaceId"],
                 arguments.get("name") or namer.mate(MateType.SLIDER), MateType.SLIDER,
                 namer=namer,
+                explicit_connectors=bool(arguments.get("explicitConnectors", False)),  # [bbl-patch]
                 min_limit=arguments.get("minLimit"), max_limit=arguments.get("maxLimit"),
                 first_offset=_extract_offsets(arguments, "first"),
                 second_offset=_extract_offsets(arguments, "second"),
@@ -4981,9 +5033,14 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "create_cylindrical_mate":
         try:
-            namer = await _default_namer(
-                arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
-            )  # [bbl-patch]
+            # [bbl-patch] Names are only needed for an unnamed mate or for explicit connectors.
+            namer = (
+                await _default_namer(
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                )
+                if not arguments.get("name") or arguments.get("explicitConnectors")
+                else None
+            )
             mate_result = await _create_mate(
                 client,
                 arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
@@ -4991,6 +5048,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 arguments["firstFaceId"], arguments["secondFaceId"],
                 arguments.get("name") or namer.mate(MateType.CYLINDRICAL), MateType.CYLINDRICAL,
                 namer=namer,
+                explicit_connectors=bool(arguments.get("explicitConnectors", False)),  # [bbl-patch]
                 min_limit=arguments.get("minLimit"), max_limit=arguments.get("maxLimit"),
                 first_offset=_extract_offsets(arguments, "first"),
                 second_offset=_extract_offsets(arguments, "second"),
