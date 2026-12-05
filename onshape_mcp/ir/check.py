@@ -41,9 +41,19 @@ async def measure(featurescript: Any, document_id: str, workspace_id: str,
     return out
 
 
+# [bbl-patch] Blend corners differ between kernels by a few tenths of a percent.
+APPROX_REL_VOLUME = 0.01
+
+
 def compare(expected: Dict[str, Any], actual: Optional[Dict[str, Any]],
             *, rel_volume: float = 1e-6, bbox_tol_mm: float = 1e-3) -> List[str]:
-    """Differences between two measurements; empty when they match."""
+    """Differences between two measurements; empty when they match.
+
+    When either side is `approximate` (a local-kernel result with fillets or
+    chamfers), volume may differ by up to `APPROX_REL_VOLUME`.
+    """
+    if expected.get("approximate") or (actual or {}).get("approximate"):
+        rel_volume = max(rel_volume, APPROX_REL_VOLUME)
     if actual is None:
         return ["could not measure the result"]
     diffs: List[str] = []

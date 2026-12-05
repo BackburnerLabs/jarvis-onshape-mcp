@@ -122,6 +122,7 @@ count). When reporting to the user, mention the session count at milestones.
 - delete_document / delete_feature / delete_feature_by_name — cleanup
 - create_version — preview: true summarizes changes since the last version + draft description; then create (only when the user asks)
 - export_feature_list / apply_feature_list — Part Studio history as a portable JSON feature list, and its native replay (plan, then apply; resumable)
+- simulate_feature_list — build a feature list locally (OpenCascade), 0 Onshape requests: expected volume/bbox per feature, optional STEP/STL
 
 ### Sketching
 - create_sketch — multi-primitive sketch. Two modes:
@@ -1740,6 +1741,35 @@ async def list_tools() -> list[Tool]:
                     },
                 },
                 "required": ["documentId", "workspaceId", "elementId"],
+            },
+        ),
+        # [bbl-patch] local kernel preview of a feature list (ir/kernel.py)
+        Tool(
+            name="simulate_feature_list",
+            description=(
+                "Build a feature list locally with OpenCascade, spending NO "
+                "Onshape requests. Returns each feature's expected solid "
+                "count / volume / bbox and stops at the first feature the "
+                "local kernel can't build (supported: variables, sketches of "
+                "lines/arcs/circles, extrudes, fillets, equal-offset chamfers). "
+                "Use it to iterate on a list before `apply_feature_list`. "
+                "`writeCheck: true` stores the final result as the list's "
+                "`check` in `inputPath` (only when the whole list simulated). "
+                "`exportPath` writes a .step or .stl to look at. Fillet/chamfer "
+                "results are marked approximate (corner blends differ slightly "
+                "from Onshape). Needs the server's `kernel` extra."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "featureList": {"type": "object", "description": "The feature list JSON."},
+                    "inputPath": {"type": "string", "description": "Absolute path of a feature list JSON file."},
+                    "writeCheck": {
+                        "type": "boolean",
+                        "description": "Write the simulated result as `check` into inputPath. Default false.",
+                    },
+                    "exportPath": {"type": "string", "description": "Absolute .step or .stl path to export the result."},
+                },
             },
         ),
         # === Feature Tools ===
@@ -5465,6 +5495,43 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             return [TextContent(type="text", text=_exception_json(ex, tool_name=name, status_code=ex.response.status_code))]
         except Exception as ex:
             logger.exception("Unexpected error applying feature list")
+            return [TextContent(type="text", text=_exception_json(ex, tool_name=name))]
+
+    elif name == "simulate_feature_list":
+        # [bbl-patch] local kernel, no Onshape requests (ir/kernel.py)
+        try:
+            from .ir.kernel import KernelUnavailable, simulate as simulate_feature_list
+            from .ir.schema import FeatureList as _FeatureList
+
+            path = arguments.get("inputPath")
+            if arguments.get("featureList") is not None:
+                fl = _FeatureList.model_validate(arguments["featureList"])
+            elif path:
+                with open(path, encoding="utf-8") as fh:
+                    fl = _FeatureList.model_validate(json.load(fh))
+            else:
+                raise ValueError("pass `featureList` or `inputPath`")
+            try:
+                sim = simulate_feature_list(fl, export_path=arguments.get("exportPath"))
+            except KernelUnavailable as ex:
+                return [TextContent(type="text", text=json.dumps(
+                    {"ok": False, "tool": name, "error": str(ex)}, indent=2))]
+            payload = {"ok": True, "tool": name, **sim}
+            if fl.check and sim.get("check"):
+                payload["matches_list_check"] = not feature_list_check.compare(fl.check, sim["check"])
+            if arguments.get("writeCheck"):
+                if not path:
+                    raise ValueError("`writeCheck` needs `inputPath`")
+                if sim["complete"]:
+                    fl.check = sim["check"]
+                    with open(path, "w", encoding="utf-8") as fh:
+                        json.dump(fl.model_dump(mode="json", exclude_none=True), fh, indent=2)
+                    payload["check_written"] = True
+                else:
+                    payload["check_written"] = False
+            return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+        except Exception as ex:
+            logger.exception("Unexpected error simulating feature list")
             return [TextContent(type="text", text=_exception_json(ex, tool_name=name))]
 
     elif name == "list_sketches":
