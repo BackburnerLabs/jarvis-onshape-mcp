@@ -21,6 +21,10 @@ dependencies = [
     "anthropic>=0.96.0",
     "claude-agent-sdk>=0.1.61",
     "pytesseract>=0.3.13",
+    # [bbl-patch] mesh interference check (check_assembly_interference mode "mesh")
+    "numpy>=1.26",
+    "manifold3d>=3.0",
+    "libigl>=2.6",
 ]
 
 [project.optional-dependencies]

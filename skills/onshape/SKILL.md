@@ -322,7 +322,16 @@ Learned the hard way on a 160-instance machine assembly (2026-12). Read before m
 
 **Fix one instance first (UI only).** With nothing fixed, the solver moves whichever cluster is cheapest. Nudging a carriage lifted the whole frame. The API can't fix instances: ask the user to right-click a base part and choose **Fix**. Recovery when something moved: delete the mate, then `transform_instance` one part of the fastened cluster; the whole cluster follows.
 
-**World poses:** `get_assembly(compact:true)` or `groupByPart:true` gives origins and rotations at every depth, including parts inside subassemblies. `get_assembly_positions` and `check_assembly_interference` only see top-level parts, so they miss anything inside a subassembly.
+**World poses:** `get_assembly(compact:true)` or `groupByPart:true` gives origins and rotations at every depth, including parts inside subassemblies. `get_assembly_positions` and the default `check_assembly_interference` only see top-level parts, so they miss anything inside a subassembly.
+
+**Clash checks:** use `check_assembly_interference` with `mode: "mesh"`. The default bbox mode flags every pair of parts whose bounding boxes overlap, so it reports many overlaps that aren't real.
+- **Cost:** about 6 requests and a few seconds of local work. The mode exports the assembly as glTF and intersects the real part shapes at every depth.
+- **Output:**
+  - Each overlap's volume in mm³ and its location.
+  - Overlaps inside one sub-assembly, usually vendor models, summarized separately.
+  - With `clearanceMm`, pairs that come closer than that gap without touching.
+- **Small overlaps** under a few mm³ on curved faces are usually tessellation error. Rerun with `resolution: "fine"` to confirm.
+- **Pose:** the check covers only the current pose. To check motion, move the parts and rerun.
 
 ### Compound rotations and nested parts
 <!-- [bbl-patch] -->

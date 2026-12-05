@@ -379,3 +379,63 @@ class TestTranslationPipeline:
         assert result.ok is False
         assert result.translation_id == ""
         assert "did not return a translation id" in (result.error_message or "")
+
+
+# [bbl-patch] mesh resolution and result filenames
+from onshape_mcp.api.export import result_filename, translation_body  # noqa: E402
+
+
+class TestTranslationBody:
+    @pytest.mark.parametrize(
+        "fmt, resolution, expected",
+        [
+            ("GLTF", None, "medium"),  # GLTF fails without one
+            ("gltf", "fine", "fine"),
+            ("OBJ", None, "fine"),
+            ("STL", "coarse", "coarse"),
+        ],
+    )
+    def test_mesh_formats_carry_resolution(self, fmt, resolution, expected):
+        body = translation_body(fmt, resolution)
+        assert body == {"formatName": fmt.upper(), "storeInDocument": False, "resolution": expected}
+
+    def test_stl_and_step_default_to_no_resolution(self):
+        assert "resolution" not in translation_body("STL")
+        assert "resolution" not in translation_body("STEP")
+
+    def test_rejects_bad_resolution_and_non_mesh_format(self):
+        with pytest.raises(ValueError, match="coarse, medium, fine"):
+            translation_body("GLTF", "ultra")
+        with pytest.raises(ValueError, match="not STEP"):
+            translation_body("STEP", "fine")
+
+    @pytest.mark.asyncio
+    async def test_export_assembly_sends_resolution(self, onshape_client):
+        onshape_client.post = AsyncMock(return_value={"id": "t", "requestState": "ACTIVE"})
+        await ExportManager(onshape_client).export_assembly("d", "w", "e", "GLTF", resolution="coarse")
+        assert onshape_client.post.call_args[1]["data"]["resolution"] == "coarse"
+
+
+class TestResultFilename:
+    def test_adds_extension_to_element_name(self):
+        assert result_filename("my assembly", b"solid x", "STL", "t1") == "my assembly.stl"
+
+    def test_keeps_matching_extension(self):
+        assert result_filename("part.STL", b"solid x", "STL", "t1") == "part.STL"
+
+    def test_sniffs_binary_gltf_and_zip(self):
+        assert result_filename("asm", b"glTF\x02\x00\x00\x00", "GLTF", "t1") == "asm.glb"
+        assert result_filename("asm", b"PK\x03\x04rest", "STL", "t1") == "asm.zip"
+        assert result_filename("asm", b'{"asset":{}}', "GLTF", "t1") == "asm.gltf"
+
+    def test_falls_back_to_translation_id(self):
+        assert result_filename(None, b"ISO-10303-21;", "STEP", "t9") == "t9.step"
+
+    @pytest.mark.asyncio
+    async def test_wait_for_translation_names_file_with_extension(self, onshape_client):
+        onshape_client.get = AsyncMock(return_value={
+            "requestState": "DONE", "resultExternalDataIds": ["x"], "name": "my assembly",
+        })
+        onshape_client.get_raw = AsyncMock(return_value=b"solid a\nendsolid a\n")
+        result = await ExportManager(onshape_client).wait_for_translation("t", "d", "STL")
+        assert result.filename == "my assembly.stl"

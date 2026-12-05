@@ -28,6 +28,50 @@ FORMAT_EXTENSIONS = {
     "PDF": "pdf",
 }
 
+# [bbl-patch] Tessellated formats take a mesh resolution. GLTF and OBJ fail
+# without one ("Invalid GLTF detail parameters"), so they get a default.
+RESOLUTIONS = ("coarse", "medium", "fine")
+DEFAULT_RESOLUTION = {"GLTF": "medium", "OBJ": "fine"}
+MESH_FORMATS = ("STL", "GLTF", "OBJ")
+
+
+def translation_body(
+    format_name: str, resolution: Optional[str] = None
+) -> Dict[str, Any]:
+    """[bbl-patch] Build the translation request body for a format.
+
+    Adds `resolution` for mesh formats: the caller's choice, else the format's
+    default (GLTF medium, OBJ fine; STL keeps Onshape's own default).
+    """
+    fmt = format_name.upper()
+    data: Dict[str, Any] = {"formatName": fmt, "storeInDocument": False}
+    res = (resolution or DEFAULT_RESOLUTION.get(fmt) or "").lower()
+    if res:
+        if res not in RESOLUTIONS:
+            raise ValueError(f"resolution must be one of {', '.join(RESOLUTIONS)}, not {resolution!r}")
+        if fmt not in MESH_FORMATS:
+            raise ValueError(f"resolution applies to {', '.join(MESH_FORMATS)} exports, not {fmt}")
+        data["resolution"] = res
+    return data
+
+
+def result_filename(name: Optional[str], data: bytes, fmt: str, translation_id: str) -> str:
+    """[bbl-patch] Give an export a filename whose extension matches its bytes.
+
+    Onshape often names the result after the element ("my assembly"), with no
+    extension. Binary glTF and zip archives are recognized from their header.
+    """
+    if data[:4] == b"glTF":
+        ext = "glb"
+    elif data[:4] == b"PK\x03\x04":
+        ext = "zip"
+    else:
+        ext = FORMAT_EXTENSIONS.get(fmt, fmt.lower())
+    base = name or translation_id
+    if base.lower().endswith("." + ext):
+        return base
+    return f"{base}.{ext}"
+
 
 @dataclass
 class TranslationResult:
@@ -69,6 +113,7 @@ class ExportManager:
         element_id: str,
         format_name: str = "STL",
         part_id: Optional[str] = None,
+        resolution: Optional[str] = None,  # [bbl-patch]
     ) -> Dict[str, Any]:
         """Start a Part Studio translation in a specified format.
 
@@ -82,6 +127,7 @@ class ExportManager:
             element_id: Part Studio element ID
             format_name: Export format (STL, STEP, PARASOLID, GLTF, OBJ)
             part_id: Optional specific part ID to export
+            resolution: Mesh resolution for STL/GLTF/OBJ (coarse, medium, fine)
 
         Returns:
             Raw translation start response (contains `id` and `requestState`).
@@ -90,10 +136,7 @@ class ExportManager:
             f"/api/v11/partstudios/d/{document_id}/w/{workspace_id}"
             f"/e/{element_id}/translations"
         )
-        data: Dict[str, Any] = {
-            "formatName": format_name.upper(),
-            "storeInDocument": False,
-        }
+        data = translation_body(format_name, resolution)  # [bbl-patch]
         if part_id:
             data["partId"] = part_id
 
@@ -105,6 +148,7 @@ class ExportManager:
         workspace_id: str,
         element_id: str,
         format_name: str = "STL",
+        resolution: Optional[str] = None,  # [bbl-patch]
     ) -> Dict[str, Any]:
         """Start an Assembly translation in a specified format.
 
@@ -113,6 +157,7 @@ class ExportManager:
             workspace_id: Workspace ID
             element_id: Assembly element ID
             format_name: Export format (STL, STEP, GLTF)
+            resolution: Mesh resolution for STL/GLTF (coarse, medium, fine)
 
         Returns:
             Raw translation start response (contains `id` and `requestState`).
@@ -121,10 +166,7 @@ class ExportManager:
             f"/api/v11/assemblies/d/{document_id}/w/{workspace_id}"
             f"/e/{element_id}/translations"
         )
-        data: Dict[str, Any] = {
-            "formatName": format_name.upper(),
-            "storeInDocument": False,
-        }
+        data = translation_body(format_name, resolution)  # [bbl-patch]
         return await self.client.post(path, data=data)
 
     async def get_translation_status(
@@ -265,10 +307,8 @@ class ExportManager:
                 raw=status,
             )
 
-        filename = (
-            status.get("resultFilename")
-            or status.get("name")
-            or f"{translation_id}.{FORMAT_EXTENSIONS.get(fmt, fmt.lower())}"
+        filename = result_filename(  # [bbl-patch] always carry an extension
+            status.get("resultFilename") or status.get("name"), data, fmt, translation_id
         )
 
         return TranslationResult(
@@ -290,6 +330,7 @@ class ExportManager:
         part_id: Optional[str] = None,
         timeout_seconds: float = 120.0,
         poll_interval_seconds: float = 1.0,
+        resolution: Optional[str] = None,  # [bbl-patch]
     ) -> TranslationResult:
         """Start a Part Studio export, poll to DONE, and download the bytes.
 
@@ -301,12 +342,14 @@ class ExportManager:
             part_id: Optional specific part ID
             timeout_seconds: Polling budget
             poll_interval_seconds: Poll cadence
+            resolution: Mesh resolution for STL/GLTF/OBJ
 
         Returns:
             TranslationResult with either bytes or an error.
         """
         start = await self.export_part_studio(
-            document_id, workspace_id, element_id, format_name, part_id
+            document_id, workspace_id, element_id, format_name, part_id,
+            resolution=resolution,
         )
         translation_id = start.get("id")
         if not translation_id:
@@ -337,10 +380,11 @@ class ExportManager:
         format_name: str = "STL",
         timeout_seconds: float = 120.0,
         poll_interval_seconds: float = 1.0,
+        resolution: Optional[str] = None,  # [bbl-patch]
     ) -> TranslationResult:
         """Start an Assembly export, poll to DONE, and download the bytes."""
         start = await self.export_assembly(
-            document_id, workspace_id, element_id, format_name
+            document_id, workspace_id, element_id, format_name, resolution=resolution
         )
         translation_id = start.get("id")
         if not translation_id:

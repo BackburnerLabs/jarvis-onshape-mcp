@@ -67,6 +67,10 @@ from .builders.revolve import RevolveBuilder, RevolveType
 from .builders.pattern import LinearPatternBuilder, CircularPatternBuilder
 from .builders.boolean import BooleanBuilder, BooleanType
 from .analysis.interference import check_assembly_interference, format_interference_result
+from .analysis.mesh_interference import (  # [bbl-patch]
+    check_assembly_interference_mesh,
+    format_mesh_interference,
+)
 from .analysis.positioning import get_assembly_positions, set_absolute_position, align_to_face
 from .analysis.occurrences import flatten_occurrences, format_compact, format_grouped, group_by_part
 from .builders.assembly_feature import build_assembly_feature, build_assembly_group
@@ -2102,6 +2106,11 @@ async def list_tools() -> list[Tool]:
                         "default": "STL",
                     },
                     "partId": {"type": "string", "description": "Optional specific part ID to export"},
+                    "resolution": {  # [bbl-patch]
+                        "type": "string",
+                        "enum": ["coarse", "medium", "fine"],
+                        "description": "Mesh resolution for STL/GLTF/OBJ. GLTF defaults to medium, OBJ to fine, STL to Onshape's default.",
+                    },
                     "timeoutSeconds": {
                         "type": "number",
                         "description": "Max seconds to wait for translation",
@@ -2136,6 +2145,11 @@ async def list_tools() -> list[Tool]:
                         "description": "Export format",
                         "default": "STL",
                     },
+                    "resolution": {  # [bbl-patch]
+                        "type": "string",
+                        "enum": ["coarse", "medium", "fine"],
+                        "description": "Mesh resolution for STL/GLTF. GLTF defaults to medium; STL to Onshape's default.",
+                    },
                     "timeoutSeconds": {
                         "type": "number",
                         "description": "Max seconds to wait for translation",
@@ -2152,13 +2166,51 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="check_assembly_interference",
-            description="Check for overlapping/interfering parts in an assembly using bounding box detection. Returns which parts overlap and by how much.",
+            description=(
+                "Check an assembly for overlapping parts. "
+                # [bbl-patch] mesh mode
+                "mode 'bbox' (default) compares bounding boxes of top-level parts only: "
+                "fast, but any parts whose boxes overlap are flagged and sub-assembly "
+                "parts are missed. mode 'mesh' exports the assembly as glTF (about 5 "
+                "requests + 1 for instance names) and intersects the real part shapes "
+                "at every depth: it reports each overlap's volume (mm³) and location, "
+                "lists overlaps inside one sub-assembly (often vendor models) "
+                "separately, and with clearanceMm also reports near misses. Use mesh "
+                "for a real clash check."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "documentId": {"type": "string", "description": "Document ID"},
                     "workspaceId": {"type": "string", "description": "Workspace ID"},
                     "elementId": {"type": "string", "description": "Assembly element ID"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["bbox", "mesh"],
+                        "default": "bbox",
+                        "description": "bbox: bounding boxes of top-level parts. mesh: real part shapes at every depth.",
+                    },
+                    "minOverlapMm3": {
+                        "type": "number",
+                        "default": 1.0,
+                        "description": "mesh mode: ignore overlaps smaller than this (mm³); filters tessellation slivers.",
+                    },
+                    "clearanceMm": {
+                        "type": "number",
+                        "default": 0,
+                        "description": "mesh mode: also list part pairs closer than this gap (mm) that do not overlap.",
+                    },
+                    "resolution": {
+                        "type": "string",
+                        "enum": ["coarse", "medium", "fine"],
+                        "default": "medium",
+                        "description": "mesh mode: tessellation resolution of the export. Use fine to confirm small overlaps on curved faces.",
+                    },
+                    "includeSubassemblyInternal": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "mesh mode: list each overlap inside a sub-assembly instead of one summary line per sub-assembly.",
+                    },
                 },
                 "required": ["documentId", "workspaceId", "elementId"],
             },
@@ -5605,6 +5657,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 part_id=arguments.get("partId"),
                 timeout_seconds=float(arguments.get("timeoutSeconds", 120)),
                 poll_interval_seconds=float(arguments.get("pollIntervalSeconds", 1.0)),
+                resolution=arguments.get("resolution"),  # [bbl-patch]
             )
             return [
                 TextContent(
@@ -5627,6 +5680,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 format_name=arguments.get("format", "STL"),
                 timeout_seconds=float(arguments.get("timeoutSeconds", 120)),
                 poll_interval_seconds=float(arguments.get("pollIntervalSeconds", 1.0)),
+                resolution=arguments.get("resolution"),  # [bbl-patch]
             )
             return [
                 TextContent(
@@ -5642,6 +5696,26 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "check_assembly_interference":
         try:
+            if arguments.get("mode", "bbox") == "mesh":  # [bbl-patch] real part shapes
+                mesh_result = await check_assembly_interference_mesh(
+                    export_manager,
+                    assembly_manager,
+                    arguments["documentId"],
+                    arguments["workspaceId"],
+                    arguments["elementId"],
+                    min_overlap_mm3=float(arguments.get("minOverlapMm3", 1.0)),
+                    clearance_mm=float(arguments.get("clearanceMm", 0.0)),
+                    resolution=arguments.get("resolution", "medium"),
+                )
+                return [
+                    TextContent(
+                        type="text",
+                        text=format_mesh_interference(
+                            mesh_result,
+                            include_internal=bool(arguments.get("includeSubassemblyInternal", False)),
+                        ),
+                    )
+                ]
             result = await check_assembly_interference(
                 assembly_manager=assembly_manager,
                 partstudio_manager=partstudio_manager,
