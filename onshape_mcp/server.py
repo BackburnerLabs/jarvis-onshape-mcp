@@ -31,6 +31,7 @@ from .builders.sketch import SketchBuilder, SketchPlane
 from .api.sketch_inspect import inspect_sketch as _inspect_sketch_feature, list_sketches as _list_sketches
 from .api.sketch_render import render_sketch_png as _render_sketch_png
 from .ops import extrude as extrude_ops  # [bbl-patch]
+from .ir.onshape_reader import read_features as read_feature_list, resolve_refs as resolve_feature_refs  # [bbl-patch]
 from .builders.thicken import ThickenBuilder, ThickenType
 from .api.assemblies import AssemblyManager
 from .api.drawing_section import DrawingSectionManager  # [bbl-patch]
@@ -119,6 +120,7 @@ count). When reporting to the user, mention the session count at milestones.
 - create_part_studio / create_assembly — new elements inside a doc
 - delete_document / delete_feature / delete_feature_by_name — cleanup
 - create_version — preview: true summarizes changes since the last version + draft description; then create (only when the user asks)
+- export_feature_list — Part Studio history as a portable JSON feature list (sketches, extrudes, variables; the rest flagged unsupported)
 
 ### Sketching
 - create_sketch — multi-primitive sketch. Two modes:
@@ -1658,6 +1660,37 @@ async def list_tools() -> list[Tool]:
                     "documentId": {"type": "string"},
                     "workspaceId": {"type": "string"},
                     "elementId": {"type": "string", "description": "Part Studio element ID"},
+                },
+                "required": ["documentId", "workspaceId", "elementId"],
+            },
+        ),
+        # [bbl-patch] Part Studio -> portable feature list
+        Tool(
+            name="export_feature_list",
+            description=(
+                "Read a Part Studio's feature tree into a portable feature list "
+                "(JSON, mm/deg): sketches in `create_sketch` constraint-first "
+                "shape with their entity IDs, extrudes and variables. Features "
+                "the format can't hold yet come back as `unsupported` with a "
+                "reason, never dropped. Faces that sketches sit on are measured "
+                "(point + normal) in one extra request unless "
+                "`resolveGeometry` is false. Costs 1-2 requests. Pass "
+                "`outputPath` to write the list to a file and get only a summary."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Part Studio element ID"},
+                    "resolveGeometry": {
+                        "type": "boolean",
+                        "description": "Measure referenced faces/edges (1 request). Default true.",
+                    },
+                    "outputPath": {
+                        "type": "string",
+                        "description": "Optional absolute path; the list is written there as JSON.",
+                    },
                 },
                 "required": ["documentId", "workspaceId", "elementId"],
             },
@@ -5320,6 +5353,37 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         except Exception as e:
             logger.exception("Unexpected error rendering sketch")
             return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+
+    elif name == "export_feature_list":
+        # [bbl-patch] Part Studio -> portable feature list (ir/onshape_reader.py)
+        try:
+            d, w, e = arguments["documentId"], arguments["workspaceId"], arguments["elementId"]
+            features_doc = await partstudio_manager.get_features(d, w, e)
+            fl = read_feature_list(features_doc)
+            resolved = 0
+            if arguments.get("resolveGeometry", True):
+                resolved = await resolve_feature_refs(fl, featurescript_manager, d, w, e)
+            doc = fl.model_dump(mode="json", exclude_none=True)
+            payload: dict = {
+                "ok": True,
+                "tool": name,
+                "summary": fl.summary(),
+                "refs_resolved": resolved,
+                "warnings": fl.warnings,
+            }
+            out_path = arguments.get("outputPath")
+            if out_path:
+                with open(out_path, "w", encoding="utf-8") as fh:
+                    json.dump(doc, fh, indent=2)
+                payload["output_path"] = out_path
+            else:
+                payload["feature_list"] = doc
+            return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+        except httpx.HTTPStatusError as ex:
+            return [TextContent(type="text", text=_exception_json(ex, tool_name=name, status_code=ex.response.status_code))]
+        except Exception as ex:
+            logger.exception("Unexpected error exporting feature list")
+            return [TextContent(type="text", text=_exception_json(ex, tool_name=name))]
 
     elif name == "list_sketches":
         try:
