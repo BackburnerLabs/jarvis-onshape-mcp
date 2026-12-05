@@ -1,5 +1,11 @@
 """Pytest configuration and shared fixtures."""
 
+import os
+
+# [bbl-patch] Keep tests from writing to the real usage log. Set before any
+# test module imports the server, whose client reads this at import time.
+os.environ["ONSHAPE_USAGE_LOG"] = "off"
+
 import pytest
 from unittest.mock import Mock, AsyncMock
 from onshape_mcp.api.client import OnshapeClient, OnshapeCredentials

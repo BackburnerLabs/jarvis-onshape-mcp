@@ -2,9 +2,13 @@
 
 import base64
 import contextvars
+import json
+import os
 import re
 import time
 from collections import Counter
+from datetime import datetime
+from pathlib import Path
 import httpx
 from typing import Any, Dict, Optional
 from pydantic import BaseModel
@@ -22,6 +26,59 @@ current_tool: contextvars.ContextVar[str] = contextvars.ContextVar(
 current_call_requests: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
     "onshape_current_call_requests", default=None
 )
+
+
+# [bbl-patch] Persistent usage log ------------------------------------------
+# One JSON line per Onshape REST request, appended to a local file so request
+# counts survive server restarts and can be summarized over days. The path
+# comes from ONSHAPE_USAGE_LOG; "0", "off", "false", "no" or "" disables it.
+DEFAULT_USAGE_LOG = Path.home() / ".onshape-mcp" / "usage.jsonl"
+
+
+def usage_log_path_from_env() -> Optional[Path]:
+    raw = os.getenv("ONSHAPE_USAGE_LOG")
+    if raw is None:
+        return DEFAULT_USAGE_LOG
+    raw = raw.strip()
+    if raw.lower() in ("", "0", "off", "false", "no"):
+        return None
+    return Path(raw).expanduser()
+
+
+def summarize_usage_log(path: Path, since_epoch: Optional[float] = None) -> Dict[str, Any]:
+    """Tally a usage log: total, by day, by tool, by endpoint, server runs."""
+    by_day: Counter = Counter()
+    by_tool: Counter = Counter()
+    by_endpoint: Counter = Counter()
+    runs = set()
+    total = 0
+    first = last = None
+    if path.exists():
+        with path.open(encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                    ts = float(rec["t"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if since_epoch is not None and ts < since_epoch:
+                    continue
+                total += 1
+                first = ts if first is None else min(first, ts)
+                last = ts if last is None else max(last, ts)
+                by_day[datetime.fromtimestamp(ts).strftime("%Y-%m-%d")] += 1
+                by_tool[rec.get("tool", "(none)")] += 1
+                by_endpoint[f"{rec.get('method', '?')} {rec.get('endpoint', '?')}"] += 1
+                runs.add(rec.get("run"))
+    return {
+        "total": total,
+        "first_epoch": first,
+        "last_epoch": last,
+        "server_runs": len(runs),
+        "by_day": dict(sorted(by_day.items())),
+        "by_tool": dict(by_tool.most_common()),
+        "by_endpoint": dict(by_endpoint.most_common()),
+    }
 
 
 class OnshapeCredentials(BaseModel):
@@ -55,6 +112,9 @@ class OnshapeClient:
         self._call_counts: Counter = Counter()
         self._tool_counts: Counter = Counter()
         self._counting_since = time.time()
+        # [bbl-patch] Persistent per-request log (None = disabled).
+        self.usage_log_path: Optional[Path] = usage_log_path_from_env()
+        self._run_id = f"{os.getpid()}-{int(self._counting_since)}"
         # [bbl-patch] Bumped on every request that may change a model (any POST
         # except a read-only FeatureScript eval, and any DELETE). Lets callers
         # tell whether a cached read is still current.
@@ -76,6 +136,26 @@ class OnshapeClient:
         counter = current_call_requests.get()  # [bbl-patch]
         if counter is not None:
             counter[0] += 1
+        self._append_usage_log(method, path)
+
+    def _append_usage_log(self, method: str, path: str) -> None:  # [bbl-patch]
+        """Append one request to the usage log; never raise."""
+        log_path = self.usage_log_path
+        if log_path is None:
+            return
+        rec = {
+            "t": round(time.time(), 3),
+            "run": self._run_id,
+            "tool": current_tool.get(),
+            "method": method,
+            "endpoint": self._normalize_path(path.split("?", 1)[0]),  # ids collapsed, query dropped
+        }
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+        except OSError as exc:
+            logger.warning(f"usage log write failed ({log_path}): {exc}")
 
     def usage_summary(self, reset: bool = False) -> Dict[str, Any]:
         """Return {total, since_epoch, by_endpoint} for requests made so far."""

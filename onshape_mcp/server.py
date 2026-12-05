@@ -5,6 +5,7 @@ import sys
 import asyncio
 import base64
 import json
+import time  # [bbl-patch]
 from typing import Any, Optional
 import httpx
 from dotenv import load_dotenv
@@ -18,7 +19,7 @@ from loguru import logger
 _package_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(_package_dir, ".env"))
 
-from .api.client import OnshapeClient, OnshapeCredentials, current_tool, current_call_requests  # [bbl-patch] current_tool, current_call_requests
+from .api.client import OnshapeClient, OnshapeCredentials, current_tool, current_call_requests, summarize_usage_log  # [bbl-patch]
 from datetime import datetime  # [bbl-patch]
 from .api.partstudio import PartStudioManager
 from .api.variables import VariableManager
@@ -98,6 +99,7 @@ quota: after a feature, check its own status + `changes` diff first, and call
 result surprises you. `get_api_usage` shows requests spent by tool and endpoint;
 every tool response also ends with an `[Onshape API: ...]` line (call + session
 count). When reporting to the user, mention the session count at milestones.
+`get_api_usage` with `log_days` summarizes a persistent log across restarts.
 
 ## Tool index
 
@@ -514,7 +516,9 @@ async def list_tools() -> list[Tool]:
                 "Count of Onshape REST API requests this MCP server has made since it "
                 "started (or since the last reset), broken down by tool and by endpoint. "
                 "Makes no Onshape request itself. Use it to see what a session cost "
-                "against the Onshape API quota."
+                "against the Onshape API quota. Pass log_days to summarize the "
+                "persistent usage log instead (survives restarts): requests by day, "
+                "tool and endpoint over the last N days."
             ),
             inputSchema={
                 "type": "object",
@@ -523,6 +527,13 @@ async def list_tools() -> list[Tool]:
                         "type": "boolean",
                         "default": False,
                         "description": "Zero the counters after reporting.",
+                    },
+                    "log_days": {  # [bbl-patch]
+                        "type": "number",
+                        "description": (
+                            "Summarize the persistent usage log over the last N days "
+                            "(0 = the whole log) instead of this server run."
+                        ),
                     },
                 },
             },
@@ -3387,6 +3398,30 @@ def _usage_footer(call_requests: int) -> Optional[str]:
     return f"[Onshape API: {call_requests} request{'s' if call_requests != 1 else ''} this call, {total} this session]"
 
 
+def _usage_log_report(days: float) -> str:  # [bbl-patch]
+    path = client.usage_log_path
+    if path is None:
+        return "Usage log is disabled (ONSHAPE_USAGE_LOG is off)."
+    since = time.time() - days * 86400 if days > 0 else None
+    u = summarize_usage_log(path, since_epoch=since)
+    window = f"last {days:g} day(s)" if days > 0 else "whole log"
+    if not u["total"]:
+        return f"No requests in the usage log ({window}). Log: {path}"
+    fmt = lambda e: datetime.fromtimestamp(e).isoformat(timespec="minutes")
+    lines = [
+        f"Onshape API requests in usage log ({window}): {u['total']}",
+        f"From {fmt(u['first_epoch'])} to {fmt(u['last_epoch'])}, {u['server_runs']} server run(s).",
+        "Counts only this machine's server; other users of the same keys are not included.",
+        f"Log: {path}",
+        "",
+        "By day:",
+    ]
+    lines += [f"  {n:6d}  {k}" for k, n in u["by_day"].items()]
+    lines += ["", "By tool:"] + [f"  {n:6d}  {k}" for k, n in u["by_tool"].items()]
+    lines += ["", "By endpoint:"] + [f"  {n:6d}  {k}" for k, n in u["by_endpoint"].items()]
+    return "\n".join(lines)
+
+
 @app.call_tool()
 async def _serve_tool(name: str, arguments: Any) -> list[TextContent | ImageContent]:  # [bbl-patch]
     """MCP entry point: dispatch to call_tool, then append the usage footer."""
@@ -3408,6 +3443,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
     current_tool.set(name)  # [bbl-patch] attribute Onshape requests to this tool
 
     if name == "get_api_usage":  # [bbl-patch]
+        if (arguments or {}).get("log_days") is not None:
+            return [TextContent(type="text", text=_usage_log_report(float(arguments["log_days"])))]
         usage = client.usage_summary(reset=bool((arguments or {}).get("reset", False)))
         started = datetime.fromtimestamp(usage["since_epoch"]).isoformat(timespec="seconds")
         lines = [f"Onshape API requests since {started}: {usage['total']}", "", "By tool:"]

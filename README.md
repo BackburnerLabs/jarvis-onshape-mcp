@@ -101,6 +101,11 @@ Every tool response ends with a line like `[Onshape API: 3 requests this call, 4
 so API quota use is visible in the chat. Set `ONSHAPE_USAGE_FOOTER=0` to turn it off.
 `get_api_usage` gives the full breakdown by tool and endpoint.
 
+Each request is also appended to a local log, `~/.onshape-mcp/usage.jsonl` (time, tool,
+method, endpoint with ids removed), so counts survive restarts. `get_api_usage` with
+`log_days: 7` summarizes the last week by day, tool and endpoint. Set `ONSHAPE_USAGE_LOG`
+to another path, or to `off` to disable it.
+
 ### Requirements
 
 - [uv](https://docs.astral.sh/uv/) on your PATH (`brew install uv` or the
