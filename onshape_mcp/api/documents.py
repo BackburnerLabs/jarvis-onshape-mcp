@@ -18,6 +18,7 @@ class DocumentInfo(BaseModel):
     public: bool = False
     description: Optional[str] = None
     thumbnail: Optional[str] = None
+    default_workspace_id: Optional[str] = None  # [bbl-patch] from the create response
 
     class Config:
         populate_by_name = True
@@ -309,6 +310,7 @@ class DocumentManager:
             public=response.get("public", False),
             description=response.get("description"),
             thumbnail=thumbnail_url,
+            default_workspace_id=(response.get("defaultWorkspace") or {}).get("id"),  # [bbl-patch]
         )
 
     # [bbl-patch] Copy a tab (Part Studio, etc.) from another document into

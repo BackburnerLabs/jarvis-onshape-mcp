@@ -1,6 +1,7 @@
 """Onshape API client for REST API communication."""
 
 import base64
+import copy
 import contextvars
 import json
 import os
@@ -89,6 +90,21 @@ class OnshapeCredentials(BaseModel):
     base_url: str = "https://cad.onshape.com"
 
 
+# [bbl-patch] Read cache ------------------------------------------------------
+_CACHEABLE_GET = re.compile(
+    r"(/features|/bodydetails|/massproperties|/elements|/parts/d/\{id\}/w/\{id\}/e/\{id\}"
+    r"|/assemblies/d/\{id\}/w/\{id\}/e/\{id\}|/metadata/.*)$"
+)
+
+
+def read_cache_ttl_from_env() -> float:
+    raw = os.getenv("ONSHAPE_READ_CACHE_TTL", "120").strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 120.0
+
+
 class OnshapeClient:
     """Client for interacting with Onshape REST API.
 
@@ -119,6 +135,14 @@ class OnshapeClient:
         # except a read-only FeatureScript eval, and any DELETE). Lets callers
         # tell whether a cached read is still current.
         self.write_seq = 0
+        # [bbl-patch] Read cache: GET responses for model reads (feature lists,
+        # assembly definitions, body details, ...) and FeatureScript evaluations,
+        # reused while no write has gone through this client and they are younger
+        # than ONSHAPE_READ_CACHE_TTL seconds (default 120; 0 turns it off). The
+        # TTL bounds how long an edit made in the Onshape UI can go unseen.
+        self._read_cache: Dict[str, tuple] = {}
+        self.read_cache_ttl = read_cache_ttl_from_env()
+        self.read_cache_hits = 0
 
     # [bbl-patch] Request accounting ------------------------------------------
     _ID_SEGMENT = re.compile(r"/[0-9a-f]{24}(?=/|$)")
@@ -168,11 +192,13 @@ class OnshapeClient:
             "since_epoch": self._counting_since,
             "by_tool": dict(self._tool_counts.most_common()),
             "by_endpoint": dict(self._call_counts.most_common()),
+            "cache_hits": self.read_cache_hits,  # [bbl-patch]
         }
         if reset:
             self._call_counts.clear()
             self._tool_counts.clear()
             self._counting_since = time.time()
+            self.read_cache_hits = 0  # [bbl-patch]
         return summary
 
     async def __aenter__(self):
@@ -235,6 +261,45 @@ class OnshapeClient:
             return result[:max_length] + "... (truncated)"
         return result
 
+    # [bbl-patch] Read cache helpers -------------------------------------------
+    def _cache_key(self, method: str, path: str, params: Any, data: Any = None) -> Optional[str]:
+        if self.read_cache_ttl <= 0:
+            return None
+        if method == "GET":
+            normalized = self._normalize_path(path.split("?", 1)[0])
+            if not _CACHEABLE_GET.search(normalized):
+                return None
+        elif not path.rstrip("/").endswith("/featurescript"):
+            return None
+        try:
+            extra = json.dumps([params, data], sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            return None
+        return f"{method} {path} {extra}"
+
+    def _cache_lookup(self, key: Optional[str]) -> Optional[Any]:
+        if key is None:
+            return None
+        hit = self._read_cache.get(key)
+        if not hit:
+            return None
+        seq, stamp, value = hit
+        if seq != self.write_seq or time.time() - stamp > self.read_cache_ttl:
+            self._read_cache.pop(key, None)
+            return None
+        self.read_cache_hits += 1
+        return copy.deepcopy(value)
+
+    def _cache_store(self, key: Optional[str], value: Any, seq: int) -> None:
+        if key is None or seq != self.write_seq:
+            return
+        if len(self._read_cache) > 256:
+            self._read_cache.clear()
+        self._read_cache[key] = (seq, time.time(), copy.deepcopy(value))
+
+    def clear_read_cache(self) -> None:
+        self._read_cache.clear()
+
     async def get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Make a GET request to Onshape API.
 
@@ -251,6 +316,12 @@ class OnshapeClient:
             "Accept": "application/json;charset=UTF-8; qs=0.09",
         }
 
+        cache_key = self._cache_key("GET", path, params)  # [bbl-patch]
+        cached = self._cache_lookup(cache_key)
+        if cached is not None:
+            return cached
+        seq = self.write_seq
+
         self._ensure_client()
         self._record_call("GET", path)  # [bbl-patch]
         logger.debug(f"GET {url} with params: {self._sanitize_for_logging(params)}")
@@ -258,6 +329,7 @@ class OnshapeClient:
         response.raise_for_status()
         result = response.json()
         logger.debug(f"GET {url} response: {self._sanitize_for_logging(result, max_length=500)}")
+        self._cache_store(cache_key, result, seq)  # [bbl-patch]
         return result
 
     async def get_raw(
@@ -328,6 +400,12 @@ class OnshapeClient:
                 return [_strip_lrt(v) for v in obj]
             return obj
         data = _strip_lrt(data)
+        # [bbl-patch] FeatureScript evaluations are reads: serve repeats from cache.
+        cache_key = self._cache_key("POST", path, params, data)
+        cached = self._cache_lookup(cache_key)
+        if cached is not None:
+            return cached
+        seq = self.write_seq
         self._record_call("POST", path)  # [bbl-patch]
         if not path.rstrip("/").endswith("/featurescript"):  # [bbl-patch]
             self.write_seq += 1
@@ -359,6 +437,7 @@ class OnshapeClient:
             return {}
         result = response.json()
         logger.debug(f"POST {url} response: {self._sanitize_for_logging(result, max_length=500)}")
+        self._cache_store(cache_key, result, seq)  # [bbl-patch]
         return result
 
     async def delete(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

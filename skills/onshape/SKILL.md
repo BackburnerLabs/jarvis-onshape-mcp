@@ -435,6 +435,12 @@ ToolSearch(query="select:mcp__onshape__create_sketch,mcp__onshape__create_sketch
 
 Saves 3-5 individual search calls per session. The multi-entity `create_sketch` collapses a lot of small cases; prefer it over per-primitive tools.
 
+## Spend fewer API requests
+
+- **Chain planned features with `build_features`.** Sketch → extrude → fillet in one call costs the feature writes plus one snapshot, and the result still has one `changes` diff. Later steps use `"$0"` (step index) or `"$ref"` (a step's `ref`) wherever they need an earlier feature id, for example `sketchFeatureId: "$0"` or `{createdBy: "$body", entityType: "EDGE"}`. It stops at the first step that does not build; fix that step, then send the rest.
+- **Read the `changes` block before reaching for `list_entities`.** `faces_added` lists each new face's id, type and outward normal, which is usually enough to pick the next sketch face.
+- **Repeat reads cost nothing for a while.** Feature lists, assembly definitions, body details and FeatureScript evaluations are cached until the next write through the server, for up to `ONSHAPE_READ_CACHE_TTL` seconds (default 120). After editing in the Onshape UI, wait that long or make any write before trusting a re-read.
+
 ## Iteration discipline
 
 This is a CAD session, not a script. When a feature builds wrong:

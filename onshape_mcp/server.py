@@ -5,6 +5,7 @@ import sys
 import asyncio
 import base64
 import json
+import re  # [bbl-patch]
 import time  # [bbl-patch]
 from typing import Any, Optional
 import httpx
@@ -36,6 +37,8 @@ from .api.featurescript import FeatureScriptManager
 from .api.export import ExportManager
 from .api.feature_apply import (
     apply_feature_and_check,
+    batch_changes,  # [bbl-patch]
+    batch_snapshot_before,  # [bbl-patch]
     apply_assembly_feature_and_check,
     update_feature_params_and_check,
     FeatureApplyResult,
@@ -138,6 +141,7 @@ list_entities, or from create_offset_plane).
 - create_linear_pattern / create_circular_pattern
 - write_featurescript_feature — escape hatch: threads, helices, sweeps, lofts, anything not primitive. Takes a complete FS source file.
 - update_feature — patch params on an existing feature (iteration)
+- build_features — run several feature steps (sketch → extrude → fillet …) in ONE call with one `changes` diff; later steps reference earlier ones as "$0" or "$ref". Prefer it for any planned chain of 2+ features.
 
 ### Introspection (USE OFTEN)
 - describe_part_studio — topology + iso render in one call (views:[] = text only). Use at milestones; a feature's own `changes` diff covers routine steps.
@@ -1762,6 +1766,47 @@ async def list_tools() -> list[Tool]:
                 "required": ["documentId", "workspaceId", "elementId"],
             },
         ),
+        Tool(  # [bbl-patch]
+            name="build_features",
+            description=(
+                "Run several Part Studio feature steps in ONE call, in order, and get one "
+                "`changes` diff for the whole batch. Cheaper than separate calls: the body "
+                "snapshot is taken once before and once after, not around every step. "
+                "Each step is {tool, args, ref?}: `tool` is a Part Studio feature tool "
+                "(create_sketch, create_sketch_rectangle, create_sketch_circle, create_extrude, "
+                "create_revolve, create_fillet, create_chamfer, create_hole, create_native_feature, "
+                "create_offset_plane, create_shell, create_loft, patterns, create_boolean, ...), "
+                "`args` are that tool's arguments without documentId/workspaceId/elementId. "
+                "Any string arg equal to '$<ref>' or '$<index>' (0-based) becomes that earlier "
+                "step's feature_id, e.g. {tool:'create_extrude', args:{sketchFeatureId:'$0', depth:10}}. "
+                "Stops at the first step that does not build unless stopOnError is false. "
+                "Returns {ok, steps:[{tool, ok, status, feature_id, ...}], changes?}."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Part Studio element ID"},
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": {"type": "string"},
+                                "args": {"type": "object"},
+                                "ref": {"type": "string", "description": "Optional name later steps can use as $name"},
+                            },
+                            "required": ["tool", "args"],
+                        },
+                    },
+                    "stopOnError": {"type": "boolean", "default": True},
+                    "trackChanges": {"type": "boolean", "default": True},
+                },
+                "required": ["documentId", "workspaceId", "elementId", "steps"],
+            },
+        ),
         Tool(
             name="create_native_feature",
             description=(
@@ -3356,12 +3401,46 @@ def _extract_offsets(arguments: dict, prefix: str) -> tuple[float, float, float]
     return (x, y, z)
 
 
+# [bbl-patch] One DefaultNamer per assembly, kept between tool calls. It stays
+# valid while every write since it was last used came from the call that used
+# it; then the next mate continues its numbering without re-reading the
+# assembly. Any other write (or a failed call) drops it.
+_NAMER_CACHE: dict[tuple, tuple] = {}
+_NAMERS_IN_USE: set = set()
+
+
 async def _default_namer(document_id: str, workspace_id: str, element_id: str) -> DefaultNamer:
     """[bbl-patch] Read the assembly's feature names so new ones continue Onshape's numbering."""
+    key = (document_id, workspace_id, element_id)
+    cached = _NAMER_CACHE.get(key)
+    if cached and cached[0] == client.write_seq:
+        _NAMERS_IN_USE.add(key)
+        return cached[1]
     definition = await assembly_manager.get_assembly_definition(
         document_id, workspace_id, element_id, params=DEFINITION_PARAMS,
     )
-    return DefaultNamer.from_definition(definition)
+    namer = DefaultNamer.from_definition(definition)
+    _NAMER_CACHE[key] = (None, namer)
+    _NAMERS_IN_USE.add(key)
+    return namer
+
+
+def _settle_namers(result: Any) -> None:
+    """[bbl-patch] After a tool call: keep the namers it used if it succeeded."""
+    if not _NAMERS_IN_USE:
+        return
+    text = ""
+    for item in result or []:
+        if isinstance(item, TextContent):
+            text = item.text
+            break
+    failed = (not text) or '"ok": false' in text or text.lstrip().lower().startswith("error")
+    for key in list(_NAMERS_IN_USE):
+        if failed or key not in _NAMER_CACHE:
+            _NAMER_CACHE.pop(key, None)
+        else:
+            _NAMER_CACHE[key] = (client.write_seq, _NAMER_CACHE[key][1])
+    _NAMERS_IN_USE.clear()
 
 
 async def _create_mate(
@@ -3442,6 +3521,34 @@ async def _create_mate(
     )
 
 
+# [bbl-patch] Tools build_features may run as steps.
+_BATCHABLE_TOOLS = frozenset({
+    "create_sketch", "create_sketch_rectangle", "create_rounded_rectangle_sketch",
+    "create_sketch_circle", "create_sketch_line", "create_sketch_arc",
+    "create_extrude", "create_revolve", "create_thicken", "create_fillet",
+    "create_chamfer", "create_hole", "create_native_feature", "create_loft",
+    "create_shell", "create_offset_plane", "create_linear_pattern",
+    "create_circular_pattern", "create_boolean",
+})
+_STEP_REF = re.compile(r"^\$([A-Za-z0-9_]+)$")
+
+
+def _resolve_step_refs(value: Any, refs: dict) -> Any:
+    """[bbl-patch] Replace "$<ref>" strings with earlier steps' feature ids (KeyError if unknown)."""
+    if isinstance(value, str):
+        m = _STEP_REF.match(value)
+        if not m:
+            return value
+        if m.group(1) not in refs:
+            raise KeyError(m.group(1))
+        return refs[m.group(1)]
+    if isinstance(value, list):
+        return [_resolve_step_refs(v, refs) for v in value]
+    if isinstance(value, dict):
+        return {k: _resolve_step_refs(v, refs) for k, v in value.items()}
+    return value
+
+
 # [bbl-patch] Usage footer. Every tool response ends with one line showing the
 # Onshape requests that call made and the running total, so API spend is
 # visible in the chat without asking. Set ONSHAPE_USAGE_FOOTER=0 to turn it off.
@@ -3488,8 +3595,13 @@ async def _serve_tool(name: str, arguments: Any) -> list[TextContent | ImageCont
     token = current_call_requests.set(counter)
     try:
         result = await call_tool(name, arguments)
+    except BaseException:
+        _NAMERS_IN_USE.clear()  # [bbl-patch]
+        _NAMER_CACHE.clear()
+        raise
     finally:
         current_call_requests.reset(token)
+    _settle_namers(result)  # [bbl-patch]
     if name != "get_api_usage" and _usage_footer_enabled():
         footer = _usage_footer(counter[0])
         if footer:
@@ -3510,6 +3622,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         lines += [f"  {n:6d}  {k}" for k, n in usage["by_tool"].items()] or ["  (none)"]
         lines += ["", "By endpoint:"]
         lines += [f"  {n:6d}  {k}" for k, n in usage["by_endpoint"].items()] or ["  (none)"]
+        lines += ["", f"Reads served from cache (no request): {usage.get('cache_hits', 0)}"]  # [bbl-patch]
         return [TextContent(type="text", text="\n".join(lines))]
 
     if name == "create_sketch_rectangle":
@@ -4419,17 +4532,19 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             part_studio_id: Optional[str] = None
             part_studio_name: Optional[str] = None
             try:
-                workspaces = await document_manager.get_workspaces(doc.id)
-                # WorkspaceInfo uses `is_main` as the Python field name
-                # (aliased from Onshape's `isMain` JSON). Pydantic v2
-                # doesn't expose the alias as an attribute on the
-                # instance, so use the python name.
-                main_ws = next((w for w in workspaces if w.is_main), None) or (
-                    workspaces[0] if workspaces else None
-                )
-                if main_ws:
-                    workspace_id = main_ws.id
-                    studios = await document_manager.find_part_studios(doc.id, main_ws.id)
+                # [bbl-patch] The create response names the default workspace;
+                # only list workspaces when it doesn't.
+                workspace_id = doc.default_workspace_id
+                if not workspace_id:
+                    workspaces = await document_manager.get_workspaces(doc.id)
+                    # WorkspaceInfo uses `is_main` as the Python field name
+                    # (aliased from Onshape's `isMain` JSON).
+                    main_ws = next((w for w in workspaces if w.is_main), None) or (
+                        workspaces[0] if workspaces else None
+                    )
+                    workspace_id = main_ws.id if main_ws else None
+                if workspace_id:
+                    studios = await document_manager.find_part_studios(doc.id, workspace_id)
                     if studios:
                         part_studio_id = studios[0].id
                         part_studio_name = studios[0].name
@@ -5384,6 +5499,71 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         except Exception as e:
             logger.exception("Unexpected error creating hole")
             return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
+
+    elif name == "build_features":  # [bbl-patch]
+        doc_id, ws_id, ps_eid = arguments["documentId"], arguments["workspaceId"], arguments["elementId"]
+        stop_on_error = bool(arguments.get("stopOnError", True))
+        track = bool(arguments.get("trackChanges", True))
+        steps = arguments.get("steps") or []
+        bad = [st.get("tool") for st in steps if st.get("tool") not in _BATCHABLE_TOOLS]
+        if bad:
+            return [TextContent(type="text", text=json.dumps({
+                "ok": False, "tool": name,
+                "error": f"not batchable: {bad}. Allowed: {sorted(_BATCHABLE_TOOLS)}",
+            }))]
+        before = await batch_snapshot_before(client, doc_id, ws_id, ps_eid) if track else None
+        refs: dict[str, str] = {}
+        results: list[dict] = []
+        all_ok = True
+        for idx, step in enumerate(steps):
+            entry: dict[str, Any] = {"index": idx, "tool": step["tool"]}
+            if step.get("ref"):
+                entry["ref"] = step["ref"]
+            try:
+                step_args = _resolve_step_refs(dict(step.get("args") or {}), refs)
+            except KeyError as e:
+                entry.update(ok=False, status="ERROR", error_message=f"unknown reference ${e.args[0]}")
+                results.append(entry)
+                all_ok = False
+                if stop_on_error:
+                    break
+                continue
+            step_args.update(documentId=doc_id, workspaceId=ws_id, elementId=ps_eid, trackChanges=False)
+            out = await call_tool(step["tool"], step_args)
+            text = next((c.text for c in out if isinstance(c, TextContent)), "")
+            try:
+                parsed = json.loads(text)
+            except (ValueError, TypeError):
+                parsed = {"ok": False, "status": "ERROR", "error_message": text[:2000]}
+            if not isinstance(parsed, dict):
+                parsed = {"ok": False, "status": "ERROR", "error_message": text[:2000]}
+            for k in ("ok", "status", "feature_id", "feature_name", "error_message", "warnings", "notes"):
+                if parsed.get(k) is not None:
+                    entry[k] = parsed[k]
+            entry.setdefault("ok", False)
+            if parsed.get("error") and not entry.get("error_message"):
+                entry["error_message"] = parsed["error"]
+            results.append(entry)
+            if entry.get("feature_id"):
+                refs[str(idx)] = entry["feature_id"]
+                if step.get("ref"):
+                    refs[step["ref"]] = entry["feature_id"]
+            if not entry["ok"]:
+                all_ok = False
+                if stop_on_error:
+                    break
+        current_tool.set(name)
+        changes = await batch_changes(client, doc_id, ws_id, ps_eid, before) if track else None
+        payload: dict[str, Any] = {"ok": all_ok, "tool": name, "steps": results}
+        if len(results) < len(steps):
+            payload["stopped_at"] = len(results) - 1
+            payload["hints"] = [
+                "A step did not build; later steps were skipped. Fix it with update_feature "
+                "(or delete it) and run the remaining steps."
+            ]
+        if changes is not None:
+            payload["changes"] = changes
+        return [TextContent(type="text", text=json.dumps(payload, indent=2))]
 
     elif name == "create_native_feature":
         try:

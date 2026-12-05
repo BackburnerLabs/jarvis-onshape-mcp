@@ -566,3 +566,47 @@ def _unwrap_fsvalue(v: Any) -> Any:
     # Scalars (string, boolean, number, value-with-units) expose the payload
     # directly under `value`.
     return v.get("value")
+
+
+# [bbl-patch] Snapshot helpers for multi-feature batches: one "before" snapshot
+# (cached when current) and one "after" probe for the whole batch.
+async def batch_snapshot_before(
+    client: Any, document_id: str, workspace_id: str, element_id: str
+) -> Optional[tuple]:
+    key = (document_id, workspace_id, element_id)
+    cached = _cached_before(client, key)
+    if cached is not None:
+        return cached
+    try:
+        return await probe_bodies(client, document_id, workspace_id, element_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"batch: before-snapshot failed ({e}); skipping diff")
+        return None
+
+
+async def batch_changes(
+    client: Any,
+    document_id: str,
+    workspace_id: str,
+    element_id: str,
+    before: Optional[tuple],
+) -> Optional[Dict[str, Any]]:
+    key = (document_id, workspace_id, element_id)
+    if before is None:
+        _SNAPSHOT_CACHE.pop(key, None)
+        return None
+    try:
+        bodies_after, mass_after = await probe_bodies(
+            client, document_id, workspace_id, element_id
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"batch: after-snapshot failed ({e}); skipping diff")
+        _SNAPSHOT_CACHE.pop(key, None)
+        return None
+    seq = getattr(client, "write_seq", None)
+    if isinstance(seq, int):
+        _SNAPSHOT_CACHE[key] = (seq, bodies_after, mass_after)
+    from .geometry_diff import compute_diff
+    return compute_diff(
+        before[0], bodies_after, mass_before=before[1], mass_after=mass_after,
+    )
