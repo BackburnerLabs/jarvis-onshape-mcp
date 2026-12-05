@@ -1,0 +1,10 @@
+{
+  "autodeskProduct": "Fusion",
+  "type": "script",
+  "author": "",
+  "description": {
+    "": "Export the active design's timeline as a feature list for native replay in Onshape."
+  },
+  "supportedOS": "windows|mac",
+  "editEnabled": true
+}
