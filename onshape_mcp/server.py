@@ -4208,7 +4208,13 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 depth = int(arguments.get("rawDepth", 1))
                 out = {
                     "instances": [
-                        {k: i.get(k) for k in ("id", "name", "type", "elementId", "documentId", "partId", "suppressed")}
+                        {
+                            **{k: i.get(k) for k in ("id", "name", "type", "elementId", "documentId", "partId", "suppressed")},
+                            # [bbl-patch] Keep the version an instance links to (set for
+                            # instances from other documents), so it can be passed as
+                            # sourceVersionId to add_assembly_instance(s).
+                            **{k: i[k] for k in ("documentVersion", "documentMicroversion") if i.get(k)},
+                        }
                         for i in ra.get("instances", [])
                     ],
                     "occurrences": [o for o in ra.get("occurrences", []) if len(o.get("path", [])) <= depth],

@@ -1,5 +1,7 @@
 """Tests for the MCP server."""
 
+import json
+
 import pytest
 from unittest.mock import Mock, AsyncMock, patch
 import httpx
@@ -2747,6 +2749,28 @@ class TestGetAssemblyElementId:
         })
         assert "elem_abc" in result[0].text
         assert "Element ID" in result[0].text
+
+    # [bbl-patch] raw dump keeps the linked version of instances from other documents
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.server.assembly_manager")
+    async def test_raw_keeps_document_version(self, mock_asm):
+        mock_asm.get_assembly_definition = AsyncMock(return_value={
+            "rootAssembly": {
+                "instances": [
+                    {"id": "inst1", "name": "Linked", "elementId": "e1", "documentId": "d2",
+                     "documentVersion": "v_linked", "documentMicroversion": "mv_linked"},
+                    {"id": "inst2", "name": "Local", "elementId": "e2", "documentId": "d"},
+                ],
+            }
+        })
+        result = await call_tool("get_assembly", {
+            "documentId": "d", "workspaceId": "w", "elementId": "e", "raw": True,
+        })
+        out = json.loads(result[0].text)
+        linked, local = out["instances"]
+        assert linked["documentVersion"] == "v_linked"
+        assert linked["documentMicroversion"] == "mv_linked"
+        assert "documentVersion" not in local
 
 
 class TestGetFaceCoordinateSystem:
