@@ -16,6 +16,13 @@ current_tool: contextvars.ContextVar[str] = contextvars.ContextVar(
     "onshape_current_tool", default="(none)"
 )
 
+# [bbl-patch] Per-invocation request counter. The server's tool dispatcher sets
+# a fresh one-item list for each tool call; _record_call increments it, so the
+# count stays exact even when tool calls run concurrently.
+current_call_requests: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+    "onshape_current_call_requests", default=None
+)
+
 
 class OnshapeCredentials(BaseModel):
     """Onshape API credentials."""
@@ -66,6 +73,9 @@ class OnshapeClient:
     def _record_call(self, method: str, path: str) -> None:
         self._call_counts[f"{method} {self._normalize_path(path)}"] += 1
         self._tool_counts[current_tool.get()] += 1
+        counter = current_call_requests.get()  # [bbl-patch]
+        if counter is not None:
+            counter[0] += 1
 
     def usage_summary(self, reset: bool = False) -> Dict[str, Any]:
         """Return {total, since_epoch, by_endpoint} for requests made so far."""

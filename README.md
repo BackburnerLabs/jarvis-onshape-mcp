@@ -97,6 +97,10 @@ Claude Code will prompt you for:
 Get a key pair at [dev-portal.onshape.com](https://dev-portal.onshape.com/).
 Both values are stored in the OS keychain and never written to disk in plaintext.
 
+Every tool response ends with a line like `[Onshape API: 3 requests this call, 42 this session]`
+so API quota use is visible in the chat. Set `ONSHAPE_USAGE_FOOTER=0` to turn it off.
+`get_api_usage` gives the full breakdown by tool and endpoint.
+
 ### Requirements
 
 - [uv](https://docs.astral.sh/uv/) on your PATH (`brew install uv` or the

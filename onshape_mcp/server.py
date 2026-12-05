@@ -18,7 +18,7 @@ from loguru import logger
 _package_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(_package_dir, ".env"))
 
-from .api.client import OnshapeClient, OnshapeCredentials, current_tool  # [bbl-patch] current_tool
+from .api.client import OnshapeClient, OnshapeCredentials, current_tool, current_call_requests  # [bbl-patch] current_tool, current_call_requests
 from datetime import datetime  # [bbl-patch]
 from .api.partstudio import PartStudioManager
 from .api.variables import VariableManager
@@ -95,7 +95,9 @@ Jarvis Onshape MCP — drive real CAD. Tools are lazy-loaded (fetch schemas via
 ToolSearch before calling). Every Onshape request counts against the API
 quota: after a feature, check its own status + `changes` diff first, and call
 `describe_part_studio` (topology + one iso render) at milestones or when the
-result surprises you. `get_api_usage` shows requests spent.
+result surprises you. `get_api_usage` shows requests spent by tool and endpoint;
+every tool response also ends with an `[Onshape API: ...]` line (call + session
+count). When reporting to the user, mention the session count at milestones.
 
 ## Tool index
 
@@ -3370,7 +3372,37 @@ async def _create_mate(
     )
 
 
+# [bbl-patch] Usage footer. Every tool response ends with one line showing the
+# Onshape requests that call made and the running total, so API spend is
+# visible in the chat without asking. Set ONSHAPE_USAGE_FOOTER=0 to turn it off.
+def _usage_footer_enabled() -> bool:
+    return os.getenv("ONSHAPE_USAGE_FOOTER", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _usage_footer(call_requests: int) -> Optional[str]:
+    try:
+        total = int(client.usage_summary()["total"])
+    except Exception:  # never let accounting break a tool response
+        return None
+    return f"[Onshape API: {call_requests} request{'s' if call_requests != 1 else ''} this call, {total} this session]"
+
+
 @app.call_tool()
+async def _serve_tool(name: str, arguments: Any) -> list[TextContent | ImageContent]:  # [bbl-patch]
+    """MCP entry point: dispatch to call_tool, then append the usage footer."""
+    counter = [0]
+    token = current_call_requests.set(counter)
+    try:
+        result = await call_tool(name, arguments)
+    finally:
+        current_call_requests.reset(token)
+    if name != "get_api_usage" and _usage_footer_enabled():
+        footer = _usage_footer(counter[0])
+        if footer:
+            result = list(result) + [TextContent(type="text", text=footer)]
+    return result
+
+
 async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageContent]:
     """Handle tool calls."""
     current_tool.set(name)  # [bbl-patch] attribute Onshape requests to this tool
