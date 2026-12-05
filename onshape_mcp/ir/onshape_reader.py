@@ -1,14 +1,20 @@
 """[bbl-patch] Read an Onshape Part Studio's feature tree into a FeatureList.
 
 `read_features` is pure: it converts a `/features` response with no requests.
-`resolve_refs` measures every EntityRef in one FeatureScript call, adding a
-point + normal so the refs can be matched in another Part Studio.
+Sketches, simple extrudes and variables become typed features; any other
+feature becomes a `native` feature with its exact parameters, picked entities
+stored as portable EntityRefs.
+
+`resolve_refs` measures what replay needs: each face-placed sketch's frame
+(one request) and, for each feature with picked entities, those entities at
+that feature's place in the history (one request per such feature).
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..api.feature_apply import _unwrap_fsvalue
@@ -18,6 +24,9 @@ from .schema import (
     EntityRef,
     Extrude,
     FeatureList,
+    NativeFeature,
+    NativeParam,
+    NativeQuery,
     PlaneRef,
     Sketch,
     SketchConstraint,
@@ -28,6 +37,19 @@ from .schema import (
 
 # Deterministic IDs of Onshape's default datum planes.
 DATUM_PLANES = {"JCC": "Front", "JDC": "Top", "JEC": "Right"}
+
+# Entities of the default features (Origin, Front, Top, Right) have the same
+# deterministic IDs in every Part Studio, so they need no matching.
+_DEFAULT_ID = re.compile(r"^(IB|J[BCDE][A-Za-z]{0,2})$")
+
+
+def is_default_id(eid: str) -> bool:
+    return bool(_DEFAULT_ID.match(eid or ""))
+
+
+def _ref(eid: str, kind: Optional[str] = None) -> EntityRef:
+    return EntityRef(ids=[eid], kind=kind, default=is_default_id(eid))
+
 
 SUPPORTED_CONSTRAINTS = set(_ENTITY_REF_ONLY) | set(_DIMENSIONED) | set(_BINARY_PAIR)
 
@@ -163,12 +185,16 @@ def _sketch_constraint(
     if ctype not in SUPPORTED_CONSTRAINTS:
         return None, f"{ctype} constraint {c.get('entityId') or ''}".strip()
     pm = _params(c)
-    refs = [pm[k]["value"] for k in ("localFirst", "localSecond") if k in pm and pm[k].get("value")]
-    external = [
-        EntityRef(ids=_query_ids(pm[k]))
-        for k in ("externalFirst", "externalSecond")
-        if k in pm and _query_ids(pm[k])
-    ]
+    local_slots = [k for k in ("localFirst", "localSecond") if k in pm and pm[k].get("value")]
+    refs = [pm[k]["value"] for k in local_slots]
+    external, ext_slots = [], []
+    for k in ("externalFirst", "externalSecond"):
+        if k in pm and _query_ids(pm[k]):
+            ids = _query_ids(pm[k])
+            external.append(_ref(ids[0]) if len(ids) == 1 else EntityRef(ids=ids))
+            ext_slots.append(k)
+    slots = local_slots + ext_slots
+    default_slots = ["localFirst", "localSecond"][: len(refs)]
     value = None
     if ctype in _DIMENSIONED:
         q = pm.get("angle") if ctype == "ANGLE" else pm.get("length")
@@ -180,6 +206,7 @@ def _sketch_constraint(
     return SketchConstraint(
         type=ctype, id=c.get("entityId") or None, entities=refs,
         value=value, direction=direction, external=external,
+        slots=None if slots == default_slots else slots,
     ), None
 
 
@@ -220,50 +247,106 @@ def _read_sketch(f: Dict[str, Any], warnings: List[str]):
     )
 
 
+# ---- native features ---------------------------------------------------------
+
+
+class _NotPortable(Exception):
+    """A parameter or query the format can't hold."""
+
+
+def _native_query(q: Dict[str, Any]) -> NativeQuery:
+    btt = q.get("btType", "")
+    if btt.startswith("BTMIndividualSketchRegionQuery") and q.get("featureId"):
+        return NativeQuery(
+            kind="sketch_regions", feature=q["featureId"],
+            filter_inner_loops=bool(q.get("filterInnerLoops", False)),
+        )
+    if btt.startswith("BTMIndividualCreatedByQuery") and q.get("featureId"):
+        return NativeQuery(
+            kind="created_by", feature=q["featureId"],
+            entity_type=q.get("entityType") or None, body_type=q.get("bodyType") or None,
+        )
+    ids = q.get("deterministicIds") or []
+    if btt.startswith("BTMIndividualQuery") and ids:
+        return NativeQuery(kind="refs", refs=[_ref(i) for i in ids])
+    raise _NotPortable(f"query {btt or '?'} ({(q.get('queryString') or '')[:60]})")
+
+
+def _native_param(p: Dict[str, Any]) -> NativeParam:
+    btt = p.get("btType", "")
+    pid = p.get("parameterId", "")
+    if btt.startswith("BTMParameterEnum"):
+        return NativeParam(id=pid, type="enum", enumName=p.get("enumName"), value=p.get("value"))
+    if btt.startswith("BTMParameterNullableQuantity"):
+        return NativeParam(
+            id=pid, type="nullableQuantity", expression=p.get("expression") or "",
+            isNull=bool(p.get("isNull", False)),
+        )
+    if btt.startswith("BTMParameterQuantity"):
+        expr = p.get("expression")
+        if not expr:
+            raise _NotPortable(f"{pid}: quantity without an expression")
+        return NativeParam(id=pid, type="quantity", expression=expr)
+    if btt.startswith("BTMParameterBoolean"):
+        return NativeParam(id=pid, type="boolean", value=bool(p.get("value", False)))
+    if btt.startswith("BTMParameterString"):
+        return NativeParam(id=pid, type="string", value=p.get("value", ""))
+    if btt.startswith("BTMParameterQueryList"):
+        return NativeParam(id=pid, type="query", queries=[_native_query(q) for q in p.get("queries") or []])
+    if btt.startswith("BTMParameterArray"):
+        items = [[_native_param(x) for x in it.get("parameters") or []] for it in p.get("items") or []]
+        return NativeParam(id=pid, type="array", items=items)
+    if btt.startswith("BTMParameterLookupTablePath"):
+        return NativeParam(id=pid, type="lookup", value=dict(p.get("value") or {}))
+    if btt.startswith("BTMParameterFeatureList"):
+        return NativeParam(id=pid, type="featureList", feature_ids=list(p.get("featureIds") or []))
+    raise _NotPortable(f"{pid}: parameter type {btt}")
+
+
+def _read_native(f: Dict[str, Any]):
+    fid, name = f.get("featureId", ""), f.get("name", "")
+    ftype = f.get("featureType", "") or f.get("btType", "")
+    sup = bool(f.get("suppressed"))
+    if not f.get("btType", "").startswith("BTMFeature"):
+        return Unsupported(id=fid, name=name, suppressed=sup, feature_type=ftype,
+                           reason=f"{f.get('btType')} is not a plain feature")
+    try:
+        params = [_native_param(p) for p in f.get("parameters") or []]
+    except _NotPortable as e:
+        return Unsupported(id=fid, name=name, suppressed=sup, feature_type=ftype,
+                           reason=f"not portable: {e}", params=_compact_params(f))
+    return NativeFeature(id=fid, name=name, suppressed=sup, feature_type=ftype, params=params)
+
+
 # ---- extrude / variable -----------------------------------------------------
 
 
 def _read_extrude(f: Dict[str, Any]):
+    """A typed Extrude when the extrude is the simple kind, else native."""
     fid, name = f.get("featureId", ""), f.get("name", "")
     pm = _params(f)
-    sup = bool(f.get("suppressed"))
 
-    def unsupported(reason: str) -> Unsupported:
-        return Unsupported(
-            id=fid, name=name, suppressed=sup, feature_type="extrude",
-            reason=reason, params=_compact_params(f),
-        )
-
-    body = _value(pm.get("bodyType"))
-    if body not in (None, "SOLID"):
-        return unsupported(f"bodyType {body}")
-    end = _value(pm.get("endBound"))
-    if end not in (None, "BLIND"):
-        return unsupported(f"endBound {end}")
-    for pid, off in _EXTRUDE_OFF_VALUES.items():
-        if pid in pm and _value(pm[pid]) not in (off, None):
-            return unsupported(f"{pid} is on")
-
+    simple = (
+        _value(pm.get("bodyType")) in (None, "SOLID")
+        and _value(pm.get("endBound")) in (None, "BLIND")
+        and all(pid not in pm or _value(pm[pid]) in (off, None) for pid, off in _EXTRUDE_OFF_VALUES.items())
+        and not ("defaultScope" in pm and _value(pm["defaultScope"]) is False)
+    )
     queries = (pm.get("entities") or {}).get("queries") or []
     sketch_ids = {
         q.get("featureId") for q in queries
         if q.get("btType", "").startswith("BTMIndividualSketchRegionQuery") and q.get("featureId")
     }
-    if len(queries) != 1 or len(sketch_ids) != 1:
-        return unsupported("extrudes picked regions or faces, not one whole sketch")
-
-    scope = None
-    if "defaultScope" in pm and _value(pm["defaultScope"]) is False:
-        scope = [EntityRef(ids=[i], kind="body") for i in _query_ids(pm.get("booleanScope") or {})]
+    if not simple or len(queries) != 1 or len(sketch_ids) != 1:
+        return _read_native(f)
 
     return Extrude(
-        id=fid, name=name, suppressed=sup,
+        id=fid, name=name, suppressed=bool(f.get("suppressed")),
         sketch=sketch_ids.pop(),
         operation=_value(pm.get("operationType")) or "NEW",
         end_type="SYMMETRIC" if _value(pm.get("symmetric")) else "BLIND",
         depth=_value(pm.get("depth")) or "0 mm",
         opposite_direction=bool(_value(pm.get("oppositeDirection"))),
-        boolean_scope=scope,
     )
 
 
@@ -280,12 +363,7 @@ def _read_variable(f: Dict[str, Any]):
     vtype = _value(pm.get("variableType")) or "LENGTH"
     expr = _value(pm.get(_VARIABLE_VALUE_PARAM.get(vtype, "lengthValue")))
     if vtype not in _VARIABLE_VALUE_PARAM or expr is None:
-        return Unsupported(
-            id=f.get("featureId", ""), name=f.get("name", ""),
-            suppressed=bool(f.get("suppressed")), feature_type="assignVariable",
-            reason=f"variable type {vtype} without a readable value",
-            params=_compact_params(f),
-        )
+        return _read_native(f)
     return Variable(
         id=f.get("featureId", ""), name=f.get("name", ""),
         suppressed=bool(f.get("suppressed")),
@@ -313,12 +391,7 @@ def read_features(features_doc: Dict[str, Any], *, source: Optional[Dict[str, An
         elif ftype == "assignVariable":
             feat = _read_variable(f)
         else:
-            feat = Unsupported(
-                id=f.get("featureId", ""), name=f.get("name", ""),
-                suppressed=bool(f.get("suppressed")), feature_type=ftype or btt,
-                reason="feature type not in the format yet",
-                params=_compact_params(f),
-            )
+            feat = _read_native(f)
         status = (states.get(f.get("featureId", "")) or {}).get("featureStatus")
         if status and status not in ("OK", "INFO"):
             warnings.append(f"feature {feat.name!r} ({feat.id}) has status {status} in the source")
@@ -327,47 +400,65 @@ def read_features(features_doc: Dict[str, Any], *, source: Optional[Dict[str, An
     if unsupported:
         warnings.append(
             f"{len(unsupported)} feature(s) can't be replayed yet: "
-            + ", ".join(f"{f.name!r} ({f.feature_type})" for f in unsupported)
+            + ", ".join(f"{f.name!r} ({f.feature_type}: {f.reason})" for f in unsupported)
         )
     return FeatureList(source={"kind": "onshape", **(source or {})}, features=out, warnings=warnings)
 
 
+def _param_refs(params: List[NativeParam]) -> Iterable[EntityRef]:
+    for p in params:
+        for q in p.queries or []:
+            yield from q.refs
+        for item in p.items or []:
+            yield from _param_refs(item)
+
+
+def feature_refs(f: Any) -> List[EntityRef]:
+    """EntityRefs a feature picks (not counting a sketch's plane)."""
+    if f.type == "sketch":
+        return [r for c in f.constraints for r in c.external]
+    if f.type == "native":
+        return list(_param_refs(f.params))
+    if f.type == "extrude" and f.boolean_scope:
+        return list(f.boolean_scope)
+    return []
+
+
 def iter_refs(fl: FeatureList) -> Iterable[EntityRef]:
-    """EntityRefs measured by entity ID: external constraint refs and boolean
-    scopes. Sketch faces are covered by the sketch frame instead."""
     for f in fl.features:
-        if f.type == "sketch":
-            for c in f.constraints:
-                yield from c.external
-        elif f.type == "extrude" and f.boolean_scope:
-            yield from f.boolean_scope
+        yield from feature_refs(f)
 
 
-# One FeatureScript call measures, at the final state of the Part Studio:
-# - each face-placed sketch's own frame (origin, normal, x), read from its
-#   sketch entities, which survive later features that change the face;
-# - each referenced entity by transient ID: kind, a point on it (closest
-#   point to its centroid, so faces with holes work) and a face's normal.
-# Each item is measured on its own; a failure marks only that item missing.
-_RESOLVE_FS = """
+# Face-placed sketches: the sketch's own frame (origin, normal, x), read from
+# its entities at the final state; those survive later edits to the face.
+_FRAMES_FS = """
 function(context is Context, queries) {
-    var sketches = {};
+    var out = {};
     for (var fid in %s) {
-        sketches[fid] = "missing";
+        out[fid] = "missing";
         try silent {
             var pl = evOwnerSketchPlane(context, {
                 "entity" : qNthElement(qCreatedBy(makeId(fid), EntityType.VERTEX), 0)
             });
-            sketches[fid] = {
+            out[fid] = {
                 "origin" : [pl.origin[0] / millimeter, pl.origin[1] / millimeter, pl.origin[2] / millimeter],
                 "normal" : [pl.normal[0], pl.normal[1], pl.normal[2]],
                 "x" : [pl.x[0], pl.x[1], pl.x[2]]
             };
         }
     }
-    var entities = {};
+    return out;
+}
+"""
+
+# Picked entities by transient ID, evaluated with the rollback bar just before
+# the feature that picks them: kind, whether a sketch owns it, a point on it
+# (closest point to its centroid, so faces with holes work) and a face normal.
+_ENTITIES_FS = """
+function(context is Context, queries) {
+    var out = {};
     for (var id in %s) {
-        entities[id] = "missing";
+        out[id] = "missing";
         try silent {
             var q = qTransient(id);
             if (size(evaluateQuery(context, q)) > 0) {
@@ -378,16 +469,20 @@ function(context is Context, queries) {
                 var c = evApproximateCentroid(context, { "entities" : q });
                 var d = evDistance(context, { "side0" : q, "side1" : c });
                 var p = d.sides[0].point;
-                var rec = { "kind" : kind, "point" : [p[0] / millimeter, p[1] / millimeter, p[2] / millimeter] };
+                var rec = {
+                    "kind" : kind,
+                    "sketch" : size(evaluateQuery(context, qSketchFilter(q, SketchObject.YES))) > 0,
+                    "point" : [p[0] / millimeter, p[1] / millimeter, p[2] / millimeter]
+                };
                 if (kind == "face") {
                     var n = evFaceTangentPlane(context, { "face" : q, "parameter" : d.sides[0].parameter }).normal;
                     rec["normal"] = [n[0], n[1], n[2]];
                 }
-                entities[id] = rec;
+                out[id] = rec;
             }
         }
     }
-    return { "sketches" : sketches, "entities" : entities };
+    return out;
 }
 """
 
@@ -396,60 +491,70 @@ def _vec(xs: Any) -> Optional[List[float]]:
     return [_r(v) for v in xs] if isinstance(xs, list) and len(xs) == 3 else None
 
 
+def _fs_errors(resp: Any) -> str:
+    return "; ".join(
+        n.get("message", "") for n in (resp or {}).get("notices") or [] if n.get("level") == "ERROR"
+    ) or "no result"
+
+
 async def resolve_refs(fl: FeatureList, featurescript: Any, document_id: str,
                        workspace_id: str, element_id: str) -> int:
-    """Measure face-sketch frames and single-ID EntityRefs in one request.
+    """Measure what replay needs. Returns how many items were measured.
 
-    Returns how many items were measured. Entities are measured at the final
-    state of the Part Studio, so one a later feature consumed stays unresolved.
+    One request for all face-sketch frames, plus one per feature that picks
+    non-default entities (measured just before that feature in the history).
     """
-    face_sketches = [f for f in fl.features if f.type == "sketch" and f.plane.face is not None]
-    refs = [r for r in iter_refs(fl) if len(r.ids) == 1]
-    sketch_ids = [f.id for f in face_sketches]
-    ids = sorted({r.ids[0] for r in refs})
-    if not sketch_ids and not ids:
-        return 0
-    resp = await featurescript.evaluate(
-        document_id, workspace_id, element_id,
-        _RESOLVE_FS % (json.dumps(sketch_ids), json.dumps(ids)),
-    )
-    data = _unwrap_fsvalue((resp or {}).get("result"))
-    if not isinstance(data, dict):
-        errors = [n.get("message", "") for n in (resp or {}).get("notices") or []
-                  if n.get("level") == "ERROR"]
-        fl.warnings.append("geometry measurement failed: " + ("; ".join(errors) or "no result"))
-        return 0
-
     done = 0
-    frames = data.get("sketches") or {}
-    unmeasured = []
-    for f in face_sketches:
-        rec = frames.get(f.id)
-        if not isinstance(rec, dict):
-            unmeasured.append(f"sketch {f.name!r} ({f.id})")
-            continue
-        f.plane.origin_mm = _vec(rec.get("origin"))
-        f.plane.normal = _vec(rec.get("normal"))
-        f.plane.x_dir = _vec(rec.get("x"))
-        done += 1
+    unmeasured: List[str] = []
 
-    ents = data.get("entities") or {}
-    for r in refs:
-        rec = ents.get(r.ids[0])
-        if not isinstance(rec, dict):
-            unmeasured.append(r.ids[0])
+    face_sketches = [f for f in fl.features if f.type == "sketch" and f.plane.face is not None]
+    if face_sketches:
+        resp = await featurescript.evaluate(
+            document_id, workspace_id, element_id,
+            _FRAMES_FS % json.dumps([f.id for f in face_sketches]),
+        )
+        data = _unwrap_fsvalue((resp or {}).get("result"))
+        if not isinstance(data, dict):
+            fl.warnings.append("sketch frame measurement failed: " + _fs_errors(resp))
+            data = {}
+        for f in face_sketches:
+            rec = data.get(f.id)
+            if not isinstance(rec, dict):
+                unmeasured.append(f"sketch {f.name!r} ({f.id})")
+                continue
+            f.plane.origin_mm = _vec(rec.get("origin"))
+            f.plane.normal = _vec(rec.get("normal"))
+            f.plane.x_dir = _vec(rec.get("x"))
+            done += 1
+
+    for index, f in enumerate(fl.features):
+        refs = [r for r in feature_refs(f) if not r.default and len(r.ids) == 1]
+        if not refs:
             continue
-        r.kind = rec.get("kind") or r.kind
-        r.point_mm = _vec(rec.get("point"))
-        r.normal = _vec(rec.get("normal"))
-        r.resolved = r.point_mm is not None
-        done += int(r.resolved)
+        ids = sorted({r.ids[0] for r in refs})
+        resp = await featurescript.evaluate(
+            document_id, workspace_id, element_id,
+            _ENTITIES_FS % json.dumps(ids), rollback_bar_index=index,
+        )
+        data = _unwrap_fsvalue((resp or {}).get("result"))
+        if not isinstance(data, dict):
+            fl.warnings.append(f"measuring refs of {f.name!r} failed: " + _fs_errors(resp))
+            data = {}
+        for r in refs:
+            rec = data.get(r.ids[0])
+            if not isinstance(rec, dict):
+                unmeasured.append(f"{r.ids[0]} in {f.name!r}")
+                continue
+            r.kind = rec.get("kind") or r.kind
+            r.in_sketch = bool(rec.get("sketch"))
+            r.point_mm = _vec(rec.get("point"))
+            r.normal = _vec(rec.get("normal"))
+            r.resolved = r.point_mm is not None
+            done += int(r.resolved)
 
     if unmeasured:
-        fl.warnings.append(
-            "could not measure (consumed by later features?): " + ", ".join(sorted(set(unmeasured)))
-        )
-    multi = [r for r in iter_refs(fl) if len(r.ids) > 1]
+        fl.warnings.append("could not measure: " + ", ".join(unmeasured))
+    multi = [r for r in iter_refs(fl) if len(r.ids) > 1 and not r.default]
     if multi:
         fl.warnings.append(f"{len(multi)} multi-entity ref(s) left unresolved")
     return done

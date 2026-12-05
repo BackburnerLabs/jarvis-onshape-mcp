@@ -404,10 +404,13 @@ def validate_entity_refs(
     here because a ".center" on a line makes no sense and Onshape will
     reject it at solve time with a clear error.
     """
+    # [bbl-patch] Entity IDs may contain dots themselves ("rect.1.bottom"),
+    # so a ref is valid when it is a known ID or a known ID plus a suffix.
     missing = []
     for ref in refs:
-        base = ref.split(".", 1)[0]
-        if base not in known_entity_ids:
+        if ref in known_entity_ids:
+            continue
+        if not any(ref.startswith(k + ".") for k in known_entity_ids):
             missing.append(ref)
     if missing:
         raise ValueError(

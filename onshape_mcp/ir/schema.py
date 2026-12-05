@@ -48,6 +48,11 @@ class EntityRef(_Model):
     resolved: bool = Field(
         False, description="True once point_mm (and normal for faces) were measured."
     )
+    default: bool = Field(
+        False,
+        description="Entity of a default feature (origin, Front/Top/Right): same IDs in every Part Studio.",
+    )
+    in_sketch: bool = Field(False, description="The entity belongs to a sketch (e.g. a sketch region).")
 
 
 class PlaneRef(_Model):
@@ -116,6 +121,14 @@ class SketchConstraint(_Model):
     value: Optional[str] = Field(None, description="Dimension expression, e.g. '10 mm' or '#width'.")
     direction: Optional[Literal["MINIMUM", "HORIZONTAL", "VERTICAL"]] = None
     external: List[EntityRef] = Field(default_factory=list)
+    slots: Optional[List[str]] = Field(
+        None,
+        description=(
+            "Parameter slot of each ref, local refs first then external "
+            "(localFirst/localSecond/externalFirst/externalSecond). None means "
+            "local refs fill localFirst, localSecond in order."
+        ),
+    )
 
 
 class Sketch(_Model):
@@ -159,6 +172,51 @@ class Variable(_Model):
     description: Optional[str] = None
 
 
+class NativeQuery(_Model):
+    """One query inside a native feature parameter.
+
+    refs:           picked model entities (matched by geometry on replay)
+    sketch_regions: all regions of a sketch feature (`feature` is its id)
+    created_by:     entities a feature created (`feature`, `entity_type`, `body_type`)
+    """
+
+    kind: Literal["refs", "sketch_regions", "created_by"]
+    refs: List[EntityRef] = Field(default_factory=list)
+    feature: Optional[str] = None
+    entity_type: Optional[str] = None
+    body_type: Optional[str] = None
+    filter_inner_loops: Optional[bool] = None
+
+
+class NativeParam(_Model):
+    """One parameter, in the shape `create_native_feature` takes, with query
+    params made portable (`queries`) and feature-list params (`feature_ids`)."""
+
+    id: str
+    type: Literal[
+        "enum", "quantity", "nullableQuantity", "boolean", "string",
+        "query", "array", "lookup", "featureList",
+    ]
+    enumName: Optional[str] = None
+    value: Any = None
+    expression: Optional[str] = None
+    isNull: Optional[bool] = None
+    queries: Optional[List[NativeQuery]] = None
+    items: Optional[List[List["NativeParam"]]] = None
+    feature_ids: Optional[List[str]] = None
+
+
+class NativeFeature(_Model):
+    """Any standard Onshape feature, replayed with its exact parameters."""
+
+    type: Literal["native"] = "native"
+    id: str
+    name: str
+    suppressed: bool = False
+    feature_type: str
+    params: List[NativeParam] = Field(default_factory=list)
+
+
 class Unsupported(_Model):
     """A feature the reader can't represent yet. Kept so nothing is lost silently."""
 
@@ -172,7 +230,7 @@ class Unsupported(_Model):
 
 
 Feature = Annotated[
-    Union[Sketch, Extrude, Variable, Unsupported],
+    Union[Sketch, Extrude, Variable, NativeFeature, Unsupported],
     Field(discriminator="type"),
 ]
 
@@ -184,9 +242,16 @@ class FeatureList(_Model):
     source: Dict[str, Any] = Field(default_factory=dict)
     features: List[Feature] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+    check: Optional[Dict[str, Any]] = Field(
+        None,
+        description="Expected result: {solids, volume_mm3, bbox_mm}. Replay compares against it.",
+    )
 
     def summary(self) -> Dict[str, int]:
         counts: Dict[str, int] = {}
         for f in self.features:
             counts[f.type] = counts.get(f.type, 0) + 1
         return counts
+
+
+NativeParam.model_rebuild()

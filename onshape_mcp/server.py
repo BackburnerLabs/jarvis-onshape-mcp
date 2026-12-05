@@ -32,6 +32,7 @@ from .api.sketch_inspect import inspect_sketch as _inspect_sketch_feature, list_
 from .api.sketch_render import render_sketch_png as _render_sketch_png
 from .ops import extrude as extrude_ops  # [bbl-patch]
 from .ir.onshape_reader import read_features as read_feature_list, resolve_refs as resolve_feature_refs  # [bbl-patch]
+from .ir import check as feature_list_check  # [bbl-patch]
 from .builders.thicken import ThickenBuilder, ThickenType
 from .api.assemblies import AssemblyManager
 from .api.drawing_section import DrawingSectionManager  # [bbl-patch]
@@ -120,7 +121,7 @@ count). When reporting to the user, mention the session count at milestones.
 - create_part_studio / create_assembly — new elements inside a doc
 - delete_document / delete_feature / delete_feature_by_name — cleanup
 - create_version — preview: true summarizes changes since the last version + draft description; then create (only when the user asks)
-- export_feature_list — Part Studio history as a portable JSON feature list (sketches, extrudes, variables; the rest flagged unsupported)
+- export_feature_list / apply_feature_list — Part Studio history as a portable JSON feature list, and its native replay (plan, then apply; resumable)
 
 ### Sketching
 - create_sketch — multi-primitive sketch. Two modes:
@@ -1670,12 +1671,16 @@ async def list_tools() -> list[Tool]:
             description=(
                 "Read a Part Studio's feature tree into a portable feature list "
                 "(JSON, mm/deg): sketches in `create_sketch` constraint-first "
-                "shape with their entity IDs, extrudes and variables. Features "
-                "the format can't hold yet come back as `unsupported` with a "
-                "reason, never dropped. Faces that sketches sit on are measured "
-                "(point + normal) in one extra request unless "
-                "`resolveGeometry` is false. Costs 1-2 requests. Pass "
-                "`outputPath` to write the list to a file and get only a summary."
+                "shape with their entity IDs, simple extrudes and variables as "
+                "typed features, every other feature as `native` with its exact "
+                "parameters. Features the format can't hold come back as "
+                "`unsupported` with a reason, never dropped. With "
+                "`resolveGeometry` (default true) it also measures what replay "
+                "needs: face-sketch frames (1 request), picked edges/faces at "
+                "their place in the history (1 request per feature that picks "
+                "geometry) and the expected volume/bbox (1 request). Pass "
+                "`outputPath` to write the list to a file and get only a summary. "
+                "Replay it with `apply_feature_list`."
             ),
             inputSchema={
                 "type": "object",
@@ -1690,6 +1695,48 @@ async def list_tools() -> list[Tool]:
                     "outputPath": {
                         "type": "string",
                         "description": "Optional absolute path; the list is written there as JSON.",
+                    },
+                },
+                "required": ["documentId", "workspaceId", "elementId"],
+            },
+        ),
+        # [bbl-patch] portable feature list -> native features
+        Tool(
+            name="apply_feature_list",
+            description=(
+                "Replay a feature list (from `export_feature_list`, or written "
+                "by hand / another tool) into a Part Studio as native features. "
+                "`mode: plan` (default) makes no requests: it lists each step, "
+                "the request count and anything that blocks replay "
+                "(unsupported features, unmeasured references). `mode: apply` "
+                "builds the features in order: 1 request each, +1 for a "
+                "feature that sits on or picks model geometry (matched by "
+                "measured point/normal), +1 at the end to compare volume/bbox "
+                "with the list's `check`. It stops at the first feature that "
+                "fails. Pass `statePath` to save progress (source id -> new "
+                "feature id) and resume a stopped run. Give the list inline "
+                "(`featureList`) or as a file (`inputPath`)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "documentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "elementId": {"type": "string", "description": "Target Part Studio element ID"},
+                    "featureList": {"type": "object", "description": "The feature list JSON."},
+                    "inputPath": {"type": "string", "description": "Absolute path of a feature list JSON file."},
+                    "mode": {"type": "string", "enum": ["plan", "apply"], "description": "Default plan."},
+                    "statePath": {
+                        "type": "string",
+                        "description": "Absolute path of a progress file; created if missing, resumed if present.",
+                    },
+                    "trackChanges": {
+                        "type": "boolean",
+                        "description": "Per-feature change diff (+2 requests per feature). Default false.",
+                    },
+                    "verify": {
+                        "type": "boolean",
+                        "description": "Compare final volume/bbox with the list's check (1 request). Default true.",
                     },
                 },
                 "required": ["documentId", "workspaceId", "elementId"],
@@ -5363,6 +5410,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             resolved = 0
             if arguments.get("resolveGeometry", True):
                 resolved = await resolve_feature_refs(fl, featurescript_manager, d, w, e)
+                fl.check = await feature_list_check.measure(featurescript_manager, d, w, e)
             doc = fl.model_dump(mode="json", exclude_none=True)
             payload: dict = {
                 "ok": True,
@@ -5383,6 +5431,40 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             return [TextContent(type="text", text=_exception_json(ex, tool_name=name, status_code=ex.response.status_code))]
         except Exception as ex:
             logger.exception("Unexpected error exporting feature list")
+            return [TextContent(type="text", text=_exception_json(ex, tool_name=name))]
+
+    elif name == "apply_feature_list":
+        # [bbl-patch] feature list -> native features (ir/compiler.py)
+        try:
+            from .ir.compiler import CompileState, FeatureListCompiler, plan as plan_feature_list
+            from .ir.schema import FeatureList as _FeatureList
+
+            if arguments.get("featureList") is not None:
+                fl = _FeatureList.model_validate(arguments["featureList"])
+            elif arguments.get("inputPath"):
+                with open(arguments["inputPath"], encoding="utf-8") as fh:
+                    fl = _FeatureList.model_validate(json.load(fh))
+            else:
+                raise ValueError("pass `featureList` or `inputPath`")
+            state_path = arguments.get("statePath")
+            state = CompileState.load(state_path) if state_path else CompileState()
+            track = bool(arguments.get("trackChanges", False))
+            verify = bool(arguments.get("verify", True))
+            if arguments.get("mode", "plan") == "plan":
+                payload = {"tool": name, "mode": "plan",
+                           **plan_feature_list(fl, track_changes=track, verify=verify, state=state)}
+            else:
+                compiler = FeatureListCompiler(
+                    client, featurescript_manager,
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                    track_changes=track, state=state, state_path=state_path,
+                )
+                payload = {"tool": name, "mode": "apply", **(await compiler.apply(fl, verify=verify))}
+            return [TextContent(type="text", text=json.dumps(payload, indent=2))]
+        except httpx.HTTPStatusError as ex:
+            return [TextContent(type="text", text=_exception_json(ex, tool_name=name, status_code=ex.response.status_code))]
+        except Exception as ex:
+            logger.exception("Unexpected error applying feature list")
             return [TextContent(type="text", text=_exception_json(ex, tool_name=name))]
 
     elif name == "list_sketches":

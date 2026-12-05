@@ -116,9 +116,17 @@ class ExtrudeBuilder:
             depth_expression = f"#{self.depth_variable}"
             depth_value_m = 0.0  # Onshape re-evaluates when variable resolves
         else:
-            parsed = parse_length(self.depth)
-            depth_expression = parsed.expression
-            depth_value_m = parsed.meters
+            try:
+                parsed = parse_length(self.depth)
+                depth_expression = parsed.expression
+                depth_value_m = parsed.meters
+            except ValueError:
+                # [bbl-patch] Any other string is an Onshape expression
+                # ("#w / 6", "2 * #t + 1 mm"); Onshape evaluates it.
+                if not isinstance(self.depth, str) or not self.depth.strip():
+                    raise
+                depth_expression = self.depth.strip()
+                depth_value_m = 0.0
 
         return {
             "btType": "BTFeatureDefinitionCall-1406",

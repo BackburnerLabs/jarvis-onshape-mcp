@@ -77,6 +77,9 @@ def build_param(p: Dict[str, Any]) -> Dict[str, Any]:
     if t == "query":
         return {"btType": "BTMParameterQueryList-148", "parameterId": pid,
                 "queries": [build_query(q) for q in p["queries"]]}
+    if t == "featureList":  # [bbl-patch] e.g. pattern/mirror "instanceFunction"
+        return {"btType": "BTMParameterFeatureList-1749", "parameterId": pid,
+                "featureIds": list(p["featureIds"])}
     if t == "array":
         return {"btType": "BTMParameterArray-2025", "parameterId": pid,
                 "items": [{"btType": "BTMArrayParameterItem-1843",

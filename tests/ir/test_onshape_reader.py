@@ -161,6 +161,12 @@ class TestSketches:
         c = sk.constraints[0]
         assert c.entities == ["a.start"] and c.external[0].ids == ["IB"]
 
+    def test_constraint_slots_kept_when_unusual(self):
+        sk = read_features(doc(sketch("S1", "JDC", [line("a", 0, 0, 0.01, 0)], [
+            con("COINCIDENT", "o", qlist("externalFirst", [q(["JQQ"])]), s("localSecond", "a.start")),
+        ]))).features[0]
+        assert sk.constraints[0].slots == ["localSecond", "externalFirst"]
+
 
 # ---- extrude / variable / other ---------------------------------------------
 
@@ -187,23 +193,30 @@ class TestExtrude:
         (b("hasDraft", True), "hasDraft"),
         (b("hasSecondDirection", True), "hasSecondDirection"),
     ])
-    def test_options_not_supported(self, param, reason):
+    def test_other_options_become_native(self, param, reason):
         e = read_features(doc(extrude("E1", "S1", qty("depth", "1 mm"), param))).features[0]
-        assert e.type == "unsupported" and reason in e.reason
-        assert e.params["depth"] == "1 mm"
+        assert e.type == "native" and e.feature_type == "extrude"
+        ids = {p.id for p in e.params}
+        assert {"depth", param["parameterId"]} <= ids
+        regions = next(p for p in e.params if p.id == "entities").queries[0]
+        assert (regions.kind, regions.feature) == ("sketch_regions", "S1")
 
-    def test_picked_regions_unsupported(self):
+    def test_picked_regions_become_refs(self):
         f = extrude("E1", "S1", qty("depth", "1 mm"))
-        f["parameters"][0] = qlist("entities", [q(["JAB"]), q(["JAC"])])
+        f["parameters"][0] = qlist("entities", [q(["JAB", "JAC"])])
         e = read_features(doc(f)).features[0]
-        assert e.type == "unsupported" and "regions" in e.reason
+        assert e.type == "native"
+        qq = next(p for p in e.params if p.id == "entities").queries[0]
+        assert qq.kind == "refs" and [r.ids for r in qq.refs] == [["JAB"], ["JAC"]]
 
-    def test_explicit_boolean_scope(self):
+    def test_explicit_boolean_scope_is_native(self):
         e = read_features(doc(extrude("E1", "S1",
             en("operationType", "REMOVE"), qty("depth", "1 mm"),
             b("defaultScope", False), qlist("booleanScope", [q(["JHD"])]),
         ))).features[0]
-        assert [r.ids for r in e.boolean_scope] == [["JHD"]]
+        assert e.type == "native"
+        scope = next(p for p in e.params if p.id == "booleanScope").queries[0]
+        assert scope.refs[0].ids == ["JHD"] and scope.refs[0].default is False
 
 
 class TestOtherFeatures:
@@ -216,15 +229,53 @@ class TestOtherFeatures:
         })).features[0]
         assert (v.type, v.variable, v.expression, v.variable_type) == ("variable", "width", "25 mm", "LENGTH")
 
-    def test_unknown_feature_kept_as_unsupported(self):
+    def test_other_feature_becomes_native(self):
         fl = read_features(doc({
             "btType": "BTMFeature-134", "featureType": "fillet", "featureId": "F1", "name": "Fillet 1",
-            "parameters": [qty("radius", "2 mm"), qlist("entities", [q(["JAB"])])],
+            "parameters": [qty("radius", "2 mm"), qlist("entities", [q(["JAB"])]),
+                           {"btType": "BTMParameterArray-2025", "parameterId": "arr", "items": [
+                               {"btType": "BTMArrayParameterItem-1843", "parameters": [b("flag", True)]}]},
+                           {"btType": "BTMParameterFeatureList-1749", "parameterId": "feats",
+                            "featureIds": ["E1"]},
+                           {"btType": "BTMParameterNullableQuantity-807", "parameterId": "lim",
+                            "expression": "", "isNull": True},
+                           {"btType": "BTMParameterLookupTablePath-1419", "parameterId": "std",
+                            "value": {"standard": "ISO"}}],
         }))
         f = fl.features[0]
-        assert f.type == "unsupported" and f.feature_type == "fillet"
-        assert f.params == {"radius": "2 mm", "entities": ["JAB"]}
+        assert f.type == "native" and f.feature_type == "fillet"
+        by_id = {p.id: p for p in f.params}
+        assert by_id["radius"].expression == "2 mm"
+        assert by_id["entities"].queries[0].refs[0].ids == ["JAB"]
+        assert by_id["arr"].items[0][0].value is True
+        assert by_id["feats"].feature_ids == ["E1"]
+        assert by_id["lim"].isNull is True and by_id["std"].value == {"standard": "ISO"}
+        assert fl.warnings == []
+
+    def test_unportable_param_is_unsupported(self):
+        fl = read_features(doc({
+            "btType": "BTMFeature-134", "featureType": "weird", "featureId": "F1", "name": "W",
+            "parameters": [{"btType": "BTMParameterReference-2434", "parameterId": "ref"}],
+        }))
+        f = fl.features[0]
+        assert f.type == "unsupported" and "BTMParameterReference" in f.reason
         assert any("can't be replayed" in w for w in fl.warnings)
+
+    def test_query_string_only_query_is_unsupported(self):
+        f = read_features(doc({
+            "btType": "BTMFeature-134", "featureType": "fillet", "featureId": "F1", "name": "F",
+            "parameters": [qlist("entities", [{"btType": "BTMIndividualQuery-138",
+                                               "queryString": "query=qEverything()"}])],
+        })).features[0]
+        assert f.type == "unsupported"
+
+    def test_default_ids_marked(self):
+        sk = read_features(doc(sketch("S1", "JDC", [line("a", 0, 0, 0.01, 0)], [
+            con("COINCIDENT", "o", s("localFirst", "a.start"), qlist("externalSecond", [q(["IB"])])),
+        ]))).features[0]
+        c = sk.constraints[0]
+        assert c.external[0].default is True
+        assert c.slots == ["localFirst", "externalSecond"]
 
     def test_error_status_warns(self):
         fl = read_features(doc(
@@ -270,34 +321,38 @@ def _fs_map(d):
 
 class TestResolveRefs:
     @pytest.mark.asyncio
-    async def test_measures_sketch_frames_and_entities(self):
+    async def test_frames_then_refs_at_rollback(self):
         fl = read_features(doc(
             sketch("S1", "JHK", [circle("c", 0, 0, 0.005)]),
             sketch("S2", "JZZ", [line("a", 0, 0, 0.01, 0)], [
-                con("COINCIDENT", "o", s("localFirst", "a.start"), qlist("externalSecond", [q(["JEDGE"])])),
+                con("COINCIDENT", "o", s("localFirst", "a.start"), qlist("externalSecond", [q(["JQA"])])),
+                con("COINCIDENT", "p", s("localFirst", "a.end"), qlist("externalSecond", [q(["IB"])])),
             ]),
         ))
         fs = Mock()
-        fs.evaluate = AsyncMock(return_value={"result": _fs_map({
-            "sketches": _fs_map({
+        fs.evaluate = AsyncMock(side_effect=[
+            {"result": _fs_map({
                 "S1": _fs_map({"origin": _fs_arr([0, 0, 10]), "normal": _fs_arr([0, 0, 1]),
                                "x": _fs_arr([1, 0, 0])}),
                 "S2": _fs_str("missing"),
-            }),
-            "entities": _fs_map({
-                "JEDGE": _fs_map({"kind": _fs_str("edge"), "point": _fs_arr([1, 2, 3])}),
-            }),
-        })})
+            })},
+            {"result": _fs_map({
+                "JQA": _fs_map({"kind": _fs_str("edge"), "point": _fs_arr([1, 2, 3]),
+                                "sketch": {"btType": "BTFSValueBoolean", "value": False}}),
+            })},
+        ])
         n = await resolve_refs(fl, fs, "d", "w", "e")
         assert n == 2
-        fs.evaluate.assert_awaited_once()
-        script = fs.evaluate.await_args[0][3]
-        assert '["S1", "S2"]' in script and '["JEDGE"]' in script
+        assert fs.evaluate.await_count == 2
+        first, second = fs.evaluate.await_args_list
+        assert '["S1", "S2"]' in first.args[3]
+        assert '["JQA"]' in second.args[3] and "IB" not in second.args[3]
+        assert second.kwargs["rollback_bar_index"] == 1
         p1 = fl.features[0].plane
         assert (p1.origin_mm, p1.normal, p1.x_dir) == ([0.0, 0.0, 10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
         assert fl.features[1].plane.origin_mm is None
         ext = fl.features[1].constraints[0].external[0]
-        assert (ext.kind, ext.point_mm, ext.resolved) == ("edge", [1.0, 2.0, 3.0], True)
+        assert (ext.kind, ext.point_mm, ext.resolved, ext.in_sketch) == ("edge", [1.0, 2.0, 3.0], True, False)
         assert any("S2" in w for w in fl.warnings)
 
     @pytest.mark.asyncio
@@ -332,7 +387,10 @@ class TestExportTool:
             sketch("S1", "JDC", [circle("c", 0, 0, 0.005)]),
             extrude("E1", "S1", qty("depth", "1 mm")),
         ))
-        mock_fs.evaluate = AsyncMock()
+        mock_fs.evaluate = AsyncMock(return_value={"result": _fs_map({
+            "solids": _fs_num(1), "volume": _fs_num(5.0),
+            "min": _fs_arr([0, 0, 0]), "max": _fs_arr([1, 1, 5]),
+        })})
         out = tmp_path / "fl.json"
         res = await call_tool("export_feature_list", {
             "documentId": "d", "workspaceId": "w", "elementId": "e", "outputPath": str(out),
@@ -343,7 +401,9 @@ class TestExportTool:
         assert "feature_list" not in payload
         written = FeatureList.model_validate(json.loads(out.read_text()))
         assert written.features[1].sketch == "S1"
-        mock_fs.evaluate.assert_not_awaited()  # datum sketch only: nothing to measure
+        # datum sketch only: just the expected-result check is measured
+        mock_fs.evaluate.assert_awaited_once()
+        assert written.check == {"solids": 1, "volume_mm3": 5.0, "bbox_mm": [0.0, 0.0, 0.0, 1.0, 1.0, 5.0]}
 
     @pytest.mark.asyncio
     @patch("onshape_mcp.server.partstudio_manager")
