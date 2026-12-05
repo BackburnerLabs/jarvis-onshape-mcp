@@ -16,17 +16,22 @@ occurrence path in the PTC_onshape_metadata extension, so results name parts
 and can tell overlaps inside one sub-assembly (often vendor models) from
 overlaps between separate parts.
 
-numpy, manifold3d and libigl are imported lazily so the server starts without
-loading them.
+numpy, manifold3d and libigl are imported here, when the server starts. On
+Windows, importing numpy's native libraries for the first time inside a running
+stdio MCP server (with its reader threads up) deadlocked the process.
 """
 
-import asyncio
 import base64
 import json
 import math
 import struct
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# [bbl-patch] Load native libraries at server start, not on first use (see above).
+import igl  # noqa: F401,E402
+import manifold3d  # noqa: F401,E402
+import numpy  # noqa: F401,E402
 
 _COMPONENT = {5120: "i1", 5121: "u1", 5122: "i2", 5123: "u2", 5125: "u4", 5126: "f4"}
 _NCOMP = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
@@ -422,8 +427,9 @@ async def check_assembly_interference_mesh(
     except Exception as e:  # noqa: BLE001 - names are a nicety; the check still runs
         names = {}
         warnings.append(f"Instance names unavailable ({e}); using part names from the export.")
-    bodies = await asyncio.to_thread(read_gltf_bodies, export.data, names)
-    result = await asyncio.to_thread(analyze_bodies, bodies, min_overlap_mm3, clearance_mm)
+    # Inline: the work takes about a second.
+    bodies = read_gltf_bodies(export.data, names)
+    result = analyze_bodies(bodies, min_overlap_mm3, clearance_mm)
     result.warnings = warnings + result.warnings
     return result
 
