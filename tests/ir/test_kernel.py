@@ -122,6 +122,24 @@ class TestSimulate:
         assert r["check"]["approximate"] is True
         assert "approximate" not in r["features"][1]["expect"]
 
+    def test_stale_dimension_stops(self):
+        s = rect("S", {"datum": "Top"}, 0, 0, 30, 20)
+        s["constraints"] = [{"type": "DISTANCE", "entities": ["l0.start", "l0.end"], "value": "#w",
+                             "direction": "HORIZONTAL"},
+                            {"type": "LENGTH", "entities": ["l1"], "value": "20 mm"}]
+        var = {"type": "variable", "id": "V", "name": "w", "variable": "w", "expression": "30 mm"}
+        assert simulate(fl_of(var, s, extrude("E", "S", "1 mm")))["complete"]
+        var["expression"] = "40 mm"
+        r = simulate(fl_of(var, s, extrude("E", "S", "1 mm")))
+        assert r["stopped"]["id"] == "S" and "doesn't solve constraints" in r["stopped"]["reason"]
+
+    def test_radius_dimension(self):
+        c = circle("C", {"datum": "Top"}, 0, 0, 5)
+        c["constraints"] = [{"type": "DIAMETER", "entities": ["c"], "value": "10 mm"}]
+        assert simulate(fl_of(c, extrude("E", "C", "1 mm")))["complete"]
+        c["constraints"][0]["value"] = "12 mm"
+        assert not simulate(fl_of(c, extrude("E", "C", "1 mm")))["complete"]
+
     def test_stops_on_unsupported(self):
         r = simulate(fl_of(
             rect("S", {"datum": "Top"}, 0, 0, 10, 10), extrude("E", "S", "1 mm"),

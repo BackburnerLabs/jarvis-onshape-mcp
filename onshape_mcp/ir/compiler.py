@@ -8,12 +8,20 @@ new feature id) so a stopped run resumes where it left off.
 
 Unsupported features and unmeasured references block replay up front: the
 compiler never skips a feature silently.
+
+`diff` / `FeatureListCompiler.sync` update a Part Studio built earlier from
+the same list: the state also keeps a fingerprint of each applied feature, so
+the diff costs no requests. Changed features are updated in place (feature and
+sketch entity IDs are kept, so downstream references survive), removed ones
+are deleted and new ones appended.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+from urllib.parse import quote
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -41,14 +49,23 @@ class CompileError(Exception):
 class CompileState:
     id_map: Dict[str, str] = field(default_factory=dict)
     done: List[str] = field(default_factory=list)
+    # [bbl-patch] source id -> fingerprint of the feature as applied (for diff)
+    applied: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"id_map": self.id_map, "done": self.done}
+        return {"id_map": self.id_map, "done": self.done, "applied": self.applied}
 
     @classmethod
     def from_dict(cls, d: Optional[Dict[str, Any]]) -> "CompileState":
         d = d or {}
-        return cls(id_map=dict(d.get("id_map") or {}), done=list(d.get("done") or []))
+        return cls(id_map=dict(d.get("id_map") or {}), done=list(d.get("done") or []),
+                   applied=dict(d.get("applied") or {}))
+
+    def forget(self, src_id: str) -> None:
+        self.id_map.pop(src_id, None)
+        self.applied.pop(src_id, None)
+        if src_id in self.done:
+            self.done.remove(src_id)
 
     @classmethod
     def load(cls, path: str) -> "CompileState":
@@ -115,6 +132,69 @@ def plan(fl: FeatureList, *, track_changes: bool = False, verify: bool = True,
         "already_done": len(done),
         "blocked": blocked,
     }
+
+
+# ---- diff (update mode) -----------------------------------------------------
+
+
+def fingerprint(f: Any) -> str:
+    """Stable hash of a feature's content, for spotting edits between lists."""
+    doc = json.dumps(f.model_dump(mode="json", exclude_none=True), sort_keys=True)
+    return hashlib.sha1(doc.encode("utf-8")).hexdigest()
+
+
+def diff(fl: FeatureList, state: CompileState) -> Dict[str, Any]:
+    """Compare a list with what was applied before. Makes no requests.
+
+    Each feature is unchanged, changed (updated in place, 1 request, +1 when it
+    picks geometry), new (appended, same cost) or removed (deleted, 1 request).
+    New features can only follow every existing one, and existing features
+    must keep their order: Onshape adds features at the end of the tree.
+    """
+    done = list(state.done)
+    present = {f.id for f in fl.features}
+    rows: List[Dict[str, Any]] = []
+    blocked: List[Dict[str, Any]] = []
+    total = 1  # one get_features to locate and check the target features
+    last_existing = max((i for i, f in enumerate(fl.features) if f.id in state.id_map), default=-1)
+    order = [f.id for f in fl.features if f.id in state.id_map]
+    kept = [fid for fid in done if fid in present]
+    if order != kept:
+        blocked.append({"id": None, "name": None,
+                        "reasons": ["existing features were reordered; reordering isn't supported"]})
+    for i, f in enumerate(fl.features):
+        row: Dict[str, Any] = {"id": f.id, "name": f.name, "type": f.type}
+        if f.id in state.id_map:
+            old = state.applied.get(f.id)
+            if old == fingerprint(f):
+                row["status"] = "unchanged"
+                rows.append(row)
+                continue
+            row["status"] = "changed"
+            if old is None:
+                row["note"] = "no fingerprint from the earlier run; updated to be safe"
+        else:
+            row["status"] = "new"
+            if i < last_existing:
+                why = ["inserted before existing features; only appending is supported"]
+                row["blocked"] = why
+                blocked.append({"id": f.id, "name": f.name, "reasons": why})
+        why = _blockers(f)
+        if why:
+            row["blocked"] = row.get("blocked", []) + why
+            blocked.append({"id": f.id, "name": f.name, "reasons": why})
+        row["requests"] = 1 + (1 if _needs_match(f) else 0)
+        total += row["requests"]
+        rows.append(row)
+    removed = [{"id": fid, "target_id": state.id_map[fid], "status": "removed", "requests": 1}
+               for fid in done if fid not in present and fid in state.id_map]
+    total += len(removed)
+    counts = {k: sum(1 for r in rows if r["status"] == k) for k in ("unchanged", "changed", "new")}
+    counts["removed"] = len(removed)
+    if fl.check:
+        total += 1
+    return {"ok": not blocked, "counts": counts, "features": rows, "removed": removed,
+            "requests": total, "blocked": blocked}
 
 
 # ---- sketch-frame transform -------------------------------------------------
@@ -279,6 +359,7 @@ class FeatureListCompiler:
         self.state = state or CompileState()
         self.state_path = state_path
         self.requests = 0
+        self._rollback = -1  # [bbl-patch] match geometry before this target index (sync)
 
     # -- helpers --
 
@@ -302,9 +383,12 @@ class FeatureListCompiler:
             })
         if plane_spec == "none" and not specs:
             return None, {}
-        resp = await self.fs.evaluate(
-            self.d, self.w, self.e, _MATCH_FS % (_fs_literal(plane_spec), _fs_literal(specs))
-        )
+        script = _MATCH_FS % (_fs_literal(plane_spec), _fs_literal(specs))
+        if self._rollback >= 0:
+            resp = await self.fs.evaluate(self.d, self.w, self.e, script,
+                                          rollback_bar_index=self._rollback)
+        else:
+            resp = await self.fs.evaluate(self.d, self.w, self.e, script)
         self.requests += 1
         data = _unwrap_fsvalue((resp or {}).get("result"))
         if not isinstance(data, dict):
@@ -523,6 +607,7 @@ class FeatureListCompiler:
                 break
             self.state.id_map[f.id] = result.feature_id
             self.state.done.append(f.id)
+            self.state.applied[f.id] = fingerprint(f)
             if self.state_path:
                 self.state.save(self.state_path)
 
@@ -534,6 +619,114 @@ class FeatureListCompiler:
             if diffs:
                 report["check"]["differences"] = diffs
                 report["ok"] = False
+        report["requests"] = self.requests
+        report["state"] = self.state.to_dict()
+        return report
+
+    # -- update an earlier replay --
+
+    def _features_path(self) -> str:
+        return f"/api/v9/partstudios/d/{self.d}/w/{self.w}/e/{self.e}/features"
+
+    async def _verify(self, fl: FeatureList, report: Dict[str, Any]) -> None:
+        actual = await geometry_check.measure(self.fs, self.d, self.w, self.e)
+        self.requests += 1
+        diffs = geometry_check.compare(fl.check, actual)
+        report["check"] = {"expected": fl.check, "actual": actual, "match": not diffs}
+        if diffs:
+            report["check"]["differences"] = diffs
+            report["ok"] = False
+
+    async def sync(self, fl: FeatureList, *, verify: bool = True) -> Dict[str, Any]:
+        """Bring a Part Studio built from an earlier version of `fl` up to date.
+
+        Order: update changed features (matching geometry as it stands just
+        before each one), delete removed ones, append new ones, then compare
+        with the list's check. Stops at the first failure; the state is saved
+        after every step, so a rerun continues.
+        """
+        d = diff(fl, self.state)
+        if not d["ok"]:
+            return {"ok": False, "stopped": "blocked", "diff": d, "steps": [], "requests": 0}
+        steps: List[Dict[str, Any]] = []
+        report: Dict[str, Any] = {"ok": True, "counts": d["counts"], "steps": steps}
+
+        feats = await self.client.get(self._features_path())
+        self.requests += 1
+        index = {f.get("featureId"): i for i, f in enumerate((feats or {}).get("features") or [])}
+        missing = [fid for fid, tid in self.state.id_map.items() if tid not in index]
+        if missing:
+            report.update(ok=False, stopped="missing",
+                          error=f"features from the earlier run are gone from the Part Studio: {missing}")
+            report["requests"] = self.requests
+            return report
+
+        rows = {r["id"]: r for r in d["features"]}
+        by_id = {f.id: f for f in fl.features}
+
+        async def run(f: Any, op: str) -> bool:
+            step: Dict[str, Any] = {"id": f.id, "name": f.name, "type": f.type, "action": op}
+            target = self.state.id_map.get(f.id)
+            self._rollback = index.get(target, -1) if op == "update" else -1
+            try:
+                payload, notes = await self._payload(f)
+            except (CompileError, ValueError, KeyError) as exc:
+                step.update(status="NOT_BUILT", error=str(exc))
+                steps.append(step)
+                return False
+            finally:
+                self._rollback = -1
+            if f.suppressed:
+                payload["feature"]["suppressed"] = True
+            if op == "update":
+                payload["feature"]["featureId"] = target
+                result = await apply_feature_and_check(
+                    self.client, self.d, self.w, self.e, payload,
+                    operation="update", feature_id=target, track_changes=self.track_changes,
+                )
+            else:
+                result = await apply_feature_and_check(
+                    self.client, self.d, self.w, self.e, payload, track_changes=self.track_changes,
+                )
+            self.requests += 1 + (2 if self.track_changes else 0)
+            step.update(status=result.status, target_id=result.feature_id)
+            if notes:
+                step["notes"] = notes
+            if result.error_message:
+                step["error"] = result.error_message
+            if self.track_changes and result.changes is not None:
+                step["changes"] = result.changes
+            steps.append(step)
+            if result.status in ("ERROR", "UNKNOWN") and not f.suppressed:
+                return False
+            self.state.id_map[f.id] = result.feature_id or target
+            if f.id not in self.state.done:
+                self.state.done.append(f.id)
+            self.state.applied[f.id] = fingerprint(f)
+            if self.state_path:
+                self.state.save(self.state_path)
+            return True
+
+        for f in fl.features:
+            if rows[f.id]["status"] == "changed" and not await run(f, "update"):
+                report.update(ok=False, stopped=f.id)
+                break
+        if report["ok"]:
+            for r in reversed(d["removed"]):
+                await self.client.delete(f"{self._features_path()}/featureid/{quote(r['target_id'], safe='')}")
+                self.requests += 1
+                steps.append({"id": r["id"], "action": "delete", "status": "DELETED",
+                              "target_id": r["target_id"]})
+                self.state.forget(r["id"])
+                if self.state_path:
+                    self.state.save(self.state_path)
+        if report["ok"]:
+            for f in fl.features:
+                if rows[f.id]["status"] == "new" and not await run(by_id[f.id], "add"):
+                    report.update(ok=False, stopped=f.id)
+                    break
+        if report["ok"] and verify and fl.check:
+            await self._verify(fl, report)
         report["requests"] = self.requests
         report["state"] = self.state.to_dict()
         return report

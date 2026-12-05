@@ -264,6 +264,134 @@ class TestSketchPayloads:
         assert eparams["oppositeDirection"]["value"] is True  # exact source direction kept
 
 
+# ---- diff / sync (update mode) ------------------------------------------------
+
+from onshape_mcp.ir.compiler import diff, fingerprint  # noqa: E402
+
+
+def applied_state(*features):
+    fl = fl_of(*features)
+    return CompileState(
+        id_map={f.id: "T_" + f.id for f in fl.features},
+        done=[f.id for f in fl.features],
+        applied={f.id: fingerprint(f) for f in fl.features},
+    )
+
+
+def deeper(depth="20 mm"):
+    return {**EXTRUDE, "depth": depth}
+
+
+class TestDiff:
+    def test_unchanged_costs_only_the_lookup(self):
+        d = diff(fl_of(SKETCH, EXTRUDE), applied_state(SKETCH, EXTRUDE))
+        assert d["ok"] and d["counts"] == {"unchanged": 2, "changed": 0, "new": 0, "removed": 0}
+        assert d["requests"] == 1
+
+    def test_changed_new_removed(self):
+        state = applied_state(SKETCH, EXTRUDE, FILLET)
+        extra = {**EXTRUDE, "id": "E2", "name": "More", "operation": "ADD"}
+        d = diff(fl_of(SKETCH, deeper(), extra), state)
+        assert d["counts"] == {"unchanged": 1, "changed": 1, "new": 1, "removed": 1}
+        assert d["removed"][0]["target_id"] == "T_F1"
+        assert d["requests"] == 1 + 1 + 1 + 1
+
+    def test_insert_in_middle_blocked(self):
+        extra = {**SKETCH, "id": "S0", "name": "Early"}
+        d = diff(fl_of(extra, SKETCH, EXTRUDE), applied_state(SKETCH, EXTRUDE))
+        assert not d["ok"] and "only appending" in d["blocked"][0]["reasons"][0]
+
+    def test_reorder_blocked(self):
+        var = {"type": "variable", "id": "V", "name": "w", "variable": "w", "expression": "1 mm"}
+        d = diff(fl_of(SKETCH, var), applied_state(var, SKETCH))
+        assert not d["ok"] and "reordered" in d["blocked"][0]["reasons"][0]
+
+    def test_old_state_without_fingerprints_updates(self):
+        state = applied_state(SKETCH)
+        state.applied = {}
+        d = diff(fl_of(SKETCH), state)
+        assert d["features"][0]["status"] == "changed" and "fingerprint" in d["features"][0]["note"]
+
+
+class TestSync:
+    def _compiler(self, fs=None, state=None, features=("T_S1", "T_E1", "T_F1"), **kw):
+        c, fs = compiler(fs, state=state, **kw)
+        c.client.get = AsyncMock(return_value={"features": [{"featureId": t} for t in features]})
+        c.client.delete = AsyncMock(return_value={})
+        return c, fs
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.ir.compiler.apply_feature_and_check", new_callable=AsyncMock)
+    async def test_update_delete_append(self, mock_apply, tmp_path):
+        state = applied_state(SKETCH, EXTRUDE, FILLET)
+        mock_apply.side_effect = [ok("T_E1"), ok("T_E2")]
+        c, _ = self._compiler(state=state, state_path=str(tmp_path / "s.json"))
+        extra = {**EXTRUDE, "id": "E2", "name": "More", "operation": "ADD"}
+        rep = await c.sync(fl_of(SKETCH, deeper(), extra), verify=False)
+        assert rep["ok"], rep
+        assert [s["action"] for s in rep["steps"]] == ["update", "delete", "add"]
+        upd = mock_apply.await_args_list[0]
+        assert upd.kwargs["operation"] == "update" and upd.kwargs["feature_id"] == "T_E1"
+        assert upd.args[4]["feature"]["featureId"] == "T_E1"
+        c.client.delete.assert_awaited_once()
+        assert c.client.delete.await_args.args[0].endswith("/featureid/T_F1")
+        assert rep["requests"] == 4
+        saved = json.loads((tmp_path / "s.json").read_text())
+        assert saved["done"] == ["S1", "E1", "E2"] and "F1" not in saved["id_map"]
+        assert saved["applied"]["E1"] == fingerprint(fl_of(deeper()).features[0])
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.ir.compiler.apply_feature_and_check", new_callable=AsyncMock)
+    async def test_update_matches_geometry_at_its_position(self, mock_apply):
+        state = applied_state(SKETCH, EXTRUDE, FILLET)
+        mock_apply.return_value = ok("T_F1")
+        fs = Mock()
+        fs.evaluate = AsyncMock(return_value=fs_result({"plane": "none", "refs": {"0": "JNEW"}}))
+        c, _ = self._compiler(fs, state=state)
+        bigger = {**FILLET, "params": [FILLET["params"][0], {"id": "radius", "type": "quantity", "expression": "2 mm"}]}
+        rep = await c.sync(fl_of(SKETCH, EXTRUDE, bigger), verify=False)
+        assert rep["ok"]
+        assert fs.evaluate.await_args.kwargs["rollback_bar_index"] == 2
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.ir.compiler.apply_feature_and_check", new_callable=AsyncMock)
+    async def test_missing_target_feature_stops(self, mock_apply):
+        c, _ = self._compiler(state=applied_state(SKETCH, EXTRUDE), features=("T_S1",))
+        rep = await c.sync(fl_of(SKETCH, deeper()), verify=False)
+        assert rep["stopped"] == "missing" and "E1" in rep["error"]
+        mock_apply.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.ir.compiler.apply_feature_and_check", new_callable=AsyncMock)
+    async def test_failed_update_stops_before_deletes(self, mock_apply):
+        mock_apply.return_value = ok("T_E1", status="ERROR")
+        c, _ = self._compiler(state=applied_state(SKETCH, EXTRUDE, FILLET))
+        rep = await c.sync(fl_of(SKETCH, deeper()), verify=False)
+        assert rep["ok"] is False and rep["stopped"] == "E1"
+        c.client.delete.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_tool_diff_mode(self, tmp_path):
+        from onshape_mcp.server import call_tool
+
+        sp = tmp_path / "s.json"
+        applied_state(SKETCH, EXTRUDE).save(str(sp))
+        res = await call_tool("apply_feature_list", {
+            "documentId": "d", "workspaceId": "w", "elementId": "e", "mode": "diff",
+            "featureList": fl_of(SKETCH, deeper()).model_dump(mode="json"), "statePath": str(sp)})
+        payload = json.loads(res[0].text)
+        assert payload["counts"]["changed"] == 1
+
+    @pytest.mark.asyncio
+    async def test_tool_sync_needs_state(self):
+        from onshape_mcp.server import call_tool
+
+        res = await call_tool("apply_feature_list", {
+            "documentId": "d", "workspaceId": "w", "elementId": "e", "mode": "sync",
+            "featureList": fl_of(SKETCH).model_dump(mode="json")})
+        assert "statePath" in json.loads(res[0].text)["error_message"]
+
+
 # ---- tool -------------------------------------------------------------------
 
 

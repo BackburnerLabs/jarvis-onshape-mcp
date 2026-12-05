@@ -128,6 +128,58 @@ def _to3d(frame, p) -> Tuple[float, float, float]:
     return tuple(o[i] + p[0] * x[i] + p[1] * y[i] for i in range(3))
 
 
+def _point(ents: Dict[str, Any], ref: str) -> Optional[Tuple[float, float]]:
+    eid, _, part = ref.partition(".")
+    e = ents.get(eid)
+    if e is None:
+        return None
+    if part in ("start", "end") and e.type == "line":
+        return tuple(getattr(e, part))
+    if part == "center" and e.type in ("circle", "arc"):
+        return tuple(e.center)
+    if part in ("start", "end") and e.type == "arc":
+        a = math.radians(e.start_angle if part == "start" else e.end_angle)
+        return (e.center[0] + e.radius * math.cos(a), e.center[1] + e.radius * math.sin(a))
+    if not part and e.type == "point":
+        return tuple(e.at)
+    return None
+
+
+def _check_dimensions(f: Any, variables: Dict[str, float]) -> None:
+    """[bbl-patch] The kernel builds sketches from their coordinates and does not
+    solve constraints. Stop when a dimension disagrees with the coordinates
+    (e.g. a variable changed but the sketch wasn't redrawn) instead of
+    returning a wrong result."""
+    ents = {e.id: e for e in f.entities if e.id}
+    for c in f.constraints:
+        if c.value is None or c.external:
+            continue
+        measured = None
+        if c.type in ("DISTANCE", "HORIZONTAL_DISTANCE", "VERTICAL_DISTANCE") and len(c.entities) == 2:
+            a, b = (_point(ents, r) for r in c.entities)
+            if a is not None and b is not None:
+                dx, dy = abs(b[0] - a[0]), abs(b[1] - a[1])
+                axis = c.type.split("_")[0] if c.type != "DISTANCE" else (c.direction or "")
+                measured = {"HORIZONTAL": dx, "VERTICAL": dy}.get(axis, math.hypot(dx, dy))
+        elif c.type == "LENGTH" and len(c.entities) == 1:
+            e = ents.get(c.entities[0])
+            if e is not None and e.type == "line":
+                measured = math.dist(e.start, e.end)
+        elif c.type in ("RADIUS", "DIAMETER") and len(c.entities) == 1:
+            e = ents.get(c.entities[0])
+            if e is not None and e.type in ("circle", "arc"):
+                measured = e.radius * (2 if c.type == "DIAMETER" else 1)
+        if measured is None:
+            continue
+        want = evaluate(c.value, variables)
+        if abs(want - measured) > 1e-6 * max(1.0, abs(want)):
+            raise NotSimulated(
+                f"sketch dimension {c.type} {c.entities} = {want:g} mm but the drawn geometry "
+                f"measures {measured:g} mm; the local kernel doesn't solve constraints, "
+                "so redraw the sketch coordinates to match"
+            )
+
+
 def _sketch_faces(bd, f: Any) -> List[Any]:
     """Closed loops of a sketch as planar faces, filled even-odd."""
     frame = _frame(f)
@@ -230,6 +282,7 @@ def simulate(fl: FeatureList, *, export_path: Optional[str] = None) -> Dict[str,
             if f.type == "variable":
                 variables[f.variable] = evaluate(f.expression, variables, angle=f.variable_type == "ANGLE")
             elif f.type == "sketch":
+                _check_dimensions(f, variables)
                 sketches[f.id] = (_sketch_faces(bd, f), _frame(f)[2])
             elif f.type == "extrude":
                 bodies = _extrude(bd, f, sketches, bodies, variables)

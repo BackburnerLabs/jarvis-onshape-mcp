@@ -1716,7 +1716,11 @@ async def list_tools() -> list[Tool]:
                 "with the list's `check`. It stops at the first feature that "
                 "fails. Pass `statePath` to save progress (source id -> new "
                 "feature id) and resume a stopped run. Give the list inline "
-                "(`featureList`) or as a file (`inputPath`)."
+                "(`featureList`) or as a file (`inputPath`). To update a Part "
+                "Studio after editing the list, pass the same `statePath`: "
+                "`mode: diff` (no requests) shows unchanged / changed / new / "
+                "removed features; `mode: sync` updates changed features in "
+                "place (IDs kept), deletes removed ones and appends new ones."
             ),
             inputSchema={
                 "type": "object",
@@ -1726,7 +1730,7 @@ async def list_tools() -> list[Tool]:
                     "elementId": {"type": "string", "description": "Target Part Studio element ID"},
                     "featureList": {"type": "object", "description": "The feature list JSON."},
                     "inputPath": {"type": "string", "description": "Absolute path of a feature list JSON file."},
-                    "mode": {"type": "string", "enum": ["plan", "apply"], "description": "Default plan."},
+                    "mode": {"type": "string", "enum": ["plan", "apply", "diff", "sync"], "description": "Default plan. diff/sync need statePath from an earlier apply."},
                     "statePath": {
                         "type": "string",
                         "description": "Absolute path of a progress file; created if missing, resumed if present.",
@@ -5480,9 +5484,22 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             state = CompileState.load(state_path) if state_path else CompileState()
             track = bool(arguments.get("trackChanges", False))
             verify = bool(arguments.get("verify", True))
-            if arguments.get("mode", "plan") == "plan":
+            mode = arguments.get("mode", "plan")
+            if mode in ("diff", "sync") and not (state_path and state.done):
+                raise ValueError(f"mode {mode} needs `statePath` from an earlier apply")
+            if mode == "plan":
                 payload = {"tool": name, "mode": "plan",
                            **plan_feature_list(fl, track_changes=track, verify=verify, state=state)}
+            elif mode == "diff":
+                from .ir.compiler import diff as diff_feature_list
+                payload = {"tool": name, "mode": "diff", **diff_feature_list(fl, state)}
+            elif mode == "sync":
+                compiler = FeatureListCompiler(
+                    client, featurescript_manager,
+                    arguments["documentId"], arguments["workspaceId"], arguments["elementId"],
+                    track_changes=track, state=state, state_path=state_path,
+                )
+                payload = {"tool": name, "mode": "sync", **(await compiler.sync(fl, verify=verify))}
             else:
                 compiler = FeatureListCompiler(
                     client, featurescript_manager,
