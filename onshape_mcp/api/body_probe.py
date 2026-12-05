@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Tuple
 
 from .client import OnshapeClient
 
-# Rows are flat number arrays (meters) to keep the response small:
+# Rows come back as comma-separated strings (meters), parsed into these fields:
 #   face: [id, type, ox, oy, oz, nx, ny, nz, radius]   (radius -1 = none)
 #   edge: [id, type, sx, sy, sz, ex, ey, ez, length]   (length -1 = unknown)
 #   vertex: [x, y, z]
@@ -29,6 +29,16 @@ function(context is Context, queries) {
     var bodyQ = qSketchFilter(qConstructionFilter(
         qModifiableEntityFilter(qBodyType(qEverything(EntityType.BODY), [BodyType.SOLID, BodyType.SHEET])),
         ConstructionObject.NO), SketchObject.NO);
+    // One string per row keeps the response small: Onshape wraps every array
+    // element in its own JSON object, strings included, so a row costs one
+    // wrapper instead of nine.
+    var joinRow = function(r) {
+        var out = "" ~ r[0];
+        for (var k = 1; k < size(r); k += 1) {
+            out = out ~ "," ~ r[k];
+        }
+        return out;
+    };
     var bodies = evaluateQuery(context, bodyQ);
     var out = makeArray(size(bodies));
     for (var bi = 0; bi < size(bodies); bi += 1) {
@@ -73,7 +83,7 @@ function(context is Context, queries) {
                     row[5] = cs.zAxis[0]; row[6] = cs.zAxis[1]; row[7] = cs.zAxis[2];
                 }
             }
-            faceRows[i] = row;
+            faceRows[i] = joinRow(row);
         }
 
         var edges = evaluateQuery(context, qOwnedByBody(body, EntityType.EDGE));
@@ -103,7 +113,7 @@ function(context is Context, queries) {
                 row[2] = p0[0]; row[3] = p0[1]; row[4] = p0[2];
                 row[5] = p1[0]; row[6] = p1[1]; row[7] = p1[2];
             }
-            edgeRows[i] = row;
+            edgeRows[i] = joinRow(row);
         }
 
         var verts = evaluateQuery(context, qOwnedByBody(body, EntityType.VERTEX));
@@ -114,7 +124,7 @@ function(context is Context, queries) {
                 var p = evVertexPoint(context, {"vertex": verts[i]}) / meter;
                 vr = [p[0], p[1], p[2]];
             }
-            vertRows[i] = vr;
+            vertRows[i] = joinRow(vr);
         }
 
         out[bi] = {"id": transientQueriesToStrings(body), "volume": vol,
@@ -123,6 +133,22 @@ function(context is Context, queries) {
     return out;
 }
 """.strip()
+
+
+def _row(raw: Any, text_fields: int) -> List[Any] | None:
+    """A probe row: a "a,b,1.0,..." string (current probe) or a list (older shape)."""
+    if isinstance(raw, list):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    parts = raw.split(",")
+    out: List[Any] = parts[:text_fields]
+    for v in parts[text_fields:]:
+        try:
+            out.append(float(v))
+        except ValueError:
+            out.append(None)
+    return out
 
 
 def _pt(x: Any, y: Any, z: Any) -> Dict[str, float]:
@@ -162,12 +188,12 @@ def parse_body_probe(result: Any) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]
             continue
         bodies.append({
             "id": b.get("id"),
-            "faces": [_face(r) for r in b.get("faces") or [] if isinstance(r, list)],
-            "edges": [_edge(r) for r in b.get("edges") or [] if isinstance(r, list)],
+            "faces": [_face(r) for r in (_row(x, 2) for x in b.get("faces") or []) if r],
+            "edges": [_edge(r) for r in (_row(x, 2) for x in b.get("edges") or []) if r],
             "vertices": [
-                {"point": _pt(*v[:3])}
-                for v in b.get("verts") or []
-                if isinstance(v, list) and len(v) >= 3
+                {"point": _pt(*(c or 0 for c in v[:3]))}
+                for v in (_row(x, 0) for x in b.get("verts") or [])
+                if v and len(v) >= 3
             ],
         })
         vol = b.get("volume")

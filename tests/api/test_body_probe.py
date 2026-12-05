@@ -79,3 +79,20 @@ def test_closed_edge_reports_measured_length():
     bodies, _ = parse_body_probe(_unwrap_fsvalue(raw))
     diff = compute_diff([], bodies)
     assert round(diff["edges_added"][0]["length_mm"], 1) == 50.3
+
+
+def test_parse_body_probe_accepts_string_rows():
+    raw = _map({
+        "id": _str("JHD"),
+        "volume": _num(2e-6),
+        "faces": _arr([_str("JHC,PLANE,0,0,0.01,0,0,1,-1"), _str("JHG,CYLINDER,0,0,0,0,0,1,0.002")]),
+        "edges": _arr([_str("JHK,LINE,0,0,0,0.01,0,0,0.01")]),
+        "verts": _arr([_str("0,0,0"), _str("0.01,0.01,0.02")]),
+    })
+    bodies, mass = parse_body_probe(_unwrap_fsvalue(_arr([raw])))
+    plane, cyl = bodies[0]["faces"]
+    assert plane["id"] == "JHC" and plane["surface"]["normal"]["z"] == 1.0
+    assert cyl["surface"]["radius"] == 0.002
+    assert bodies[0]["edges"][0]["geometry"]["length"] == 0.01
+    assert bodies[0]["vertices"][1]["point"]["z"] == 0.02
+    assert mass == {"bodies": {"-all-": {"volume": [2e-6]}}}
