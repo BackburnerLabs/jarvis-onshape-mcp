@@ -30,7 +30,7 @@ from .api.versions import VersionManager  # [bbl-patch]
 from .builders.sketch import SketchBuilder, SketchPlane
 from .api.sketch_inspect import inspect_sketch as _inspect_sketch_feature, list_sketches as _list_sketches
 from .api.sketch_render import render_sketch_png as _render_sketch_png
-from .builders.extrude import ExtrudeBuilder, ExtrudeEndType, ExtrudeType
+from .ops import extrude as extrude_ops  # [bbl-patch]
 from .builders.thicken import ThickenBuilder, ThickenType
 from .api.assemblies import AssemblyManager
 from .api.drawing_section import DrawingSectionManager  # [bbl-patch]
@@ -3207,52 +3207,6 @@ def _feature_apply_json(
     return json.dumps(payload, indent=2)
 
 
-# Standard datum plane deterministic ids. Anything else in a sketch's
-# `sketchPlane` parameter signals the sketch was placed on a picked face.
-_STANDARD_PLANE_IDS = frozenset({"JCC", "JDC", "JEC"})
-
-
-async def _sketch_is_on_face(
-    document_id: str,
-    workspace_id: str,
-    element_id: str,
-    sketch_feature_id: str,
-) -> bool:
-    """Return True if the named sketch was placed on a picked face (vs a
-    standard Front/Top/Right plane).
-
-    Walks the sketch feature's `sketchPlane` parameter and checks whether the
-    referenced deterministic id matches a default plane (JCC/JDC/JEC) or
-    something else. Returns False on any lookup or shape error so callers
-    fall back to legacy behavior rather than crash.
-    """
-    try:
-        feats = await partstudio_manager.get_features(
-            document_id, workspace_id, element_id
-        )
-        sketch = next(
-            (
-                f for f in feats.get("features", []) or []
-                if f.get("featureId") == sketch_feature_id
-            ),
-            None,
-        )
-        if not sketch:
-            return False
-        for p in sketch.get("parameters", []) or []:
-            if p.get("parameterId") != "sketchPlane":
-                continue
-            queries = p.get("queries") or []
-            for q in queries:
-                ids = q.get("deterministicIds") or []
-                for ent_id in ids:
-                    if ent_id and ent_id not in _STANDARD_PLANE_IDS:
-                        return True
-        return False
-    except Exception:  # noqa: BLE001
-        return False
-
-
 async def _resolve_sketch_plane_id(
     arguments: dict,
 ) -> tuple[str, SketchPlane, list[str]]:
@@ -3712,93 +3666,29 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
             return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
 
     elif name == "create_extrude":
+        # [bbl-patch] Logic lives in ops/extrude.py, shared with batch callers.
         try:
-            raw_op = arguments.get("operationType", "NEW")
-            try:
-                op_type = ExtrudeType[raw_op]
-            except KeyError:
-                return [TextContent(type="text", text=_exception_json(
-                    ValueError(
-                        f"Invalid operationType {raw_op!r}; must be NEW | ADD | REMOVE | INTERSECT"
-                    ),
-                    tool_name=name,
-                ))]
-            raw_end = arguments.get("endType", "BLIND")
-            try:
-                end_type = ExtrudeEndType[raw_end]
-            except KeyError:
-                return [TextContent(type="text", text=_exception_json(
-                    ValueError(
-                        f"Invalid endType {raw_end!r}; must be BLIND | SYMMETRIC"
-                    ),
-                    tool_name=name,
-                ))]
-            # Smart default for the silent-no-op trap (dogfooder #7): a REMOVE
-            # extrude on a sketch placed on a picked face cuts AWAY from the
-            # face by default, which means cutting into air -- Onshape returns
-            # `INFO: nothing to cut`, helper reports ok=true, Claude moves on
-            # unaware. When `oppositeDirection` isn't passed explicitly AND
-            # the operation is REMOVE AND the sketch lives on a picked face,
-            # default to True so the cut goes INTO material. Surface a `notes`
-            # entry in the response so callers see what got auto-decided.
-            # Auto-flip oppositeDirection on REMOVE+faceId. Earlier the check
-            # gated on `"oppositeDirection" in arguments` — but MCP clients
-            # fill schema defaults before dispatch, so `{oppositeDirection:
-            # false}` could arrive even when the LLM omitted the field. We
-            # now treat None and absent the same, and auto-flip on REMOVE+
-            # faceId unless the caller explicitly opts out via
-            # `forceOppositeDirection` (rare override for cutting through
-            # from underneath). The tool schema no longer declares a False
-            # default so clean clients don't auto-fill.
-            opp_raw = arguments.get("oppositeDirection")
-            force_flag = arguments.get("forceOppositeDirection")  # explicit override
-            opp = bool(opp_raw) if opp_raw is not None else False
-            notes: list[str] = []
-            if op_type == ExtrudeType.REMOVE and force_flag is None:
-                on_face = await _sketch_is_on_face(
-                    arguments["documentId"],
-                    arguments["workspaceId"],
-                    arguments["elementId"],
-                    arguments["sketchFeatureId"],
-                )
-                if on_face:
-                    opp = True
-                    notes.append(
-                        "auto-set oppositeDirection=true because this REMOVE "
-                        "extrude is sketched on a picked face — cutting INTO "
-                        "the material, not out into air. Pass "
-                        "`forceOppositeDirection: false` to override and "
-                        "extrude away from the face (e.g. cutting through "
-                        "from underneath)."
-                    )
-            elif force_flag is not None:
-                opp = bool(force_flag)
-                notes.append(
-                    f"forceOppositeDirection={bool(force_flag)} honored explicitly; "
-                    "auto-detect skipped. Only use this when you need the non-default "
-                    "direction on a REMOVE-on-face cut."
-                )
-
-            extrude = ExtrudeBuilder(
-                name=arguments.get("name", "Extrude"),
-                sketch_feature_id=arguments["sketchFeatureId"],
-                operation_type=op_type,
-                opposite_direction=opp,
-                end_type=end_type,
-            )
-            extrude.set_depth(arguments["depth"], variable_name=arguments.get("variableDepth"))
-
-            result = await apply_feature_and_check(
+            op = await extrude_ops.create_extrude(
                 client,
+                partstudio_manager,
                 arguments["documentId"],
                 arguments["workspaceId"],
                 arguments["elementId"],
-                extrude.build(),
+                sketch_feature_id=arguments["sketchFeatureId"],
+                depth=arguments["depth"],
+                operation_type=arguments.get("operationType", "NEW"),
+                end_type=arguments.get("endType", "BLIND"),
+                name=arguments.get("name", "Extrude"),
+                variable_depth=arguments.get("variableDepth"),
+                opposite_direction=arguments.get("oppositeDirection"),
+                force_opposite_direction=arguments.get("forceOppositeDirection"),
                 track_changes=bool(arguments.get("trackChanges", True)),
             )
             return [TextContent(type="text", text=_feature_apply_json(
-                result, tool_name=name, notes=notes,
+                op.result, tool_name=name, notes=op.notes,
             ))]
+        except ValueError as e:
+            return [TextContent(type="text", text=_exception_json(e, tool_name=name))]
         except httpx.HTTPStatusError as e:
             logger.error(f"API error creating extrude: {e.response.status_code} - {e.response.text[:500]}")
             return [TextContent(type="text", text=_exception_json(e, tool_name=name, status_code=e.response.status_code))]
